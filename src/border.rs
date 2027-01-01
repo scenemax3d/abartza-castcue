@@ -174,16 +174,18 @@ fn paint(hwnd: HWND, a: Area, locked: bool) {
             }
         }
         let mut t = tab(a);
-        let prefix = if a.w < 135 {
-            ""
-        } else if locked {
-            "REC   "
+        let text: Vec<u16> = if locked {
+            if a.w < 135 {
+                "■  Stop".to_string()
+            } else {
+                "■   Stop recording".to_string()
+            }
         } else {
-            "Move   "
-        };
-        let text: Vec<u16> = format!("{prefix}{} × {}", a.w, a.h)
-            .encode_utf16()
-            .collect();
+            let prefix = if a.w < 135 { "" } else { "Move   " };
+            format!("{prefix}{} × {}", a.w, a.h)
+        }
+        .encode_utf16()
+        .collect();
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, 0xffffff);
         SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
@@ -206,6 +208,23 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     return 0;
                 }
                 WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
+                WM_SETCURSOR | WM_LBUTTONDOWN if locked => {
+                    let mut point = POINT { x: 0, y: 0 };
+                    if GetCursorPos(&mut point) != 0 {
+                        let t = tab(a);
+                        if (t.left..t.right).contains(&(point.x - a.x + PAD))
+                            && (t.top..t.bottom).contains(&(point.y - a.y + PAD))
+                        {
+                            if msg == WM_LBUTTONDOWN {
+                                crate::controls::request(crate::controls::Action::Stop);
+                            } else {
+                                SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                            }
+                            return 1;
+                        }
+                    }
+                    return DefWindowProcW(hwnd, msg, w, l);
+                }
                 WM_SETCURSOR | WM_LBUTTONDOWN | WM_MOUSEMOVE if !locked => {
                     let mut point = POINT { x: 0, y: 0 };
                     if GetCursorPos(&mut point) == 0 {

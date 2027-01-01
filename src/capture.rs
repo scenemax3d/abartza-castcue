@@ -9,7 +9,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub fn ffmpeg() -> PathBuf {
     if let Some(x) = std::env::var_os("CASTCUE_FFMPEG") {
@@ -105,6 +105,8 @@ impl Area {
         c.args([
             "-f",
             "gdigrab",
+            "-probesize",
+            "32",
             "-framerate",
             fps,
             "-offset_x",
@@ -152,12 +154,12 @@ fn encode(c: &mut Command, a: Area, cam: Option<Placement>, mic: bool, file: &Pa
             "[out]",
         ]);
     } else {
-        c.args(["-map", "0:v"]);
+        c.args(["-map", if mic { "1:v" } else { "0:v" }]);
     }
     if mic {
         c.args([
             "-map",
-            "1:a",
+            "0:a",
             "-af",
             preview::METER,
             "-c:a",
@@ -176,7 +178,11 @@ fn encode(c: &mut Command, a: Area, cam: Option<Placement>, mic: bool, file: &Pa
         "-pix_fmt",
         "yuv420p",
         "-movflags",
-        "+frag_keyframe+empty_moov+default_base_moof",
+        "+faststart",
+        "-fps_mode",
+        "cfr",
+        "-r",
+        "30",
         "-g",
         "60",
         "-progress",
@@ -184,11 +190,11 @@ fn encode(c: &mut Command, a: Area, cam: Option<Placement>, mic: bool, file: &Pa
     ])
     .arg(file);
     if cam.is_some() {
-        preview::camera_output(c, "1:v");
+        preview::camera_output(c, "0:v");
     }
 }
 pub enum Event {
-    Started(bool),
+    Started,
     Done(Result<PathBuf, String>),
 }
 pub struct Session {
@@ -227,6 +233,42 @@ impl Session {
         Self { events, stop, feed }
     }
 }
+fn record_command(
+    a: Area,
+    cam: Option<&(String, Placement)>,
+    mic: Option<&str>,
+    file: &Path,
+) -> Command {
+    let mut c = command();
+    // DirectShow can take seconds to initialize. Opening gdigrab first would
+    // timestamp a desktop frame before that delay, freezing the start of the MP4.
+    let mut inputs = vec![];
+    if let Some((v, _)) = cam {
+        inputs.push(format!("video={v}"))
+    }
+    if let Some(m) = mic {
+        inputs.push(format!("audio={m}"))
+    }
+    if !inputs.is_empty() {
+        c.args([
+            "-thread_queue_size",
+            "128",
+            "-rtbufsize",
+            "128M",
+            "-f",
+            "dshow",
+            "-probesize",
+            "1000000",
+            "-analyzeduration",
+            "200000",
+            "-i",
+            &inputs.join(":"),
+        ]);
+    }
+    a.input(&mut c);
+    encode(&mut c, a, cam.map(|c| c.1), mic.is_some(), file);
+    c
+}
 fn record(
     a: Area,
     cam: Option<(String, Placement)>,
@@ -242,37 +284,7 @@ fn record(
             .format("CastCue %Y-%m-%d %H-%M-%S-%3f.mp4")
             .to_string(),
     );
-    let mut c = command();
-    a.input(&mut c);
-    let mut inputs = vec![];
-    if let Some((v, _)) = &cam {
-        inputs.push(format!("video={v}"))
-    }
-    if let Some(m) = &mic {
-        inputs.push(format!("audio={m}"))
-    }
-    if !inputs.is_empty() {
-        c.args([
-            "-thread_queue_size",
-            "128",
-            "-rtbufsize",
-            "128M",
-            "-f",
-            "dshow",
-            "-i",
-            &inputs.join(":"),
-        ]);
-    }
-    encode(&mut c, a, cam.as_ref().map(|c| c.1), mic.is_some(), &file);
-    let hot = unsafe {
-        RegisterHotKey(
-            std::ptr::null_mut(),
-            1,
-            MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
-            VK_F8 as u32,
-        ) != 0
-    };
-    thread::sleep(Duration::from_millis(450));
+    let mut c = record_command(a, cam.as_ref(), mic.as_deref(), &file);
     let mut child = c
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -287,7 +299,7 @@ fn record(
     loop {
         if progress.try_recv().is_ok() {
             started = true;
-            let _ = tx.send(Event::Started(hot));
+            let _ = tx.send(Event::Started);
             ctx.request_repaint();
         }
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
@@ -305,19 +317,7 @@ fn record(
                 msg.lines().next().unwrap_or("")
             ));
         }
-        let mut msg = unsafe { std::mem::zeroed() };
-        let key = hot
-            && unsafe {
-                PeekMessageW(
-                    &mut msg,
-                    std::ptr::null_mut(),
-                    WM_HOTKEY,
-                    WM_HOTKEY,
-                    PM_REMOVE,
-                ) != 0
-            };
-        if stopping.is_none() && (key || !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)))
-        {
+        if stopping.is_none() && !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(b"q\n");
             }
@@ -336,6 +336,28 @@ fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn opens_devices_before_the_desktop_clock_starts() {
+        let area = Area {
+            x: 7,
+            y: 117,
+            w: 1906,
+            h: 898,
+        };
+        let camera = ("Webcam".to_string(), Placement::default());
+        for (cam, mic) in [
+            (Some(&camera), None),
+            (None, Some("Mic")),
+            (Some(&camera), Some("Mic")),
+        ] {
+            let c = record_command(area, cam, mic, Path::new("clip.mp4"));
+            let args: Vec<_> = c.get_args().collect();
+            let index = |name: &str| args.iter().position(|v| *v == name).unwrap();
+            assert!(index("dshow") < index("gdigrab"));
+            assert_eq!(args[index("-fps_mode") + 1], "cfr");
+            assert_eq!(args[index("-r") + 1], "30");
+        }
+    }
     #[test]
     fn recognizes_only_usable_sources() {
         let d = parse(
@@ -362,7 +384,6 @@ mod tests {
                 std::process::id()
             ));
             let mut c = command();
-            c.args(["-f", "lavfi", "-i", "color=c=blue:s=640x360:r=30:d=1"]);
             let mut sources = vec![];
             if cam {
                 sources.push("color=red:s=320x240:r=30:d=1[out0]");
@@ -377,6 +398,7 @@ mod tests {
             if !sources.is_empty() {
                 c.args(["-f", "lavfi", "-i", &sources.join(";")]);
             }
+            c.args(["-f", "lavfi", "-i", "color=c=blue:s=640x360:r=30:d=1"]);
             encode(
                 &mut c,
                 area,

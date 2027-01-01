@@ -12,7 +12,7 @@ pub const METER: &str = r"aresample=async=1000,astats=metadata=1:reset=1:measure
 const CROP: &str = "crop=w='min(iw,ih*16/9)':h='min(ih,iw*9/16)'";
 pub fn camera_filter(rect: Area) -> String {
     format!(
-        "[1:v]{CROP},scale={}:{},setsar=1[face];[0:v][face]overlay={}:{}[out]",
+        "[0:v]{CROP},scale={}:{},setsar=1[face];[1:v][face]overlay={}:{}[out]",
         rect.w, rect.h, rect.x, rect.y
     )
 }

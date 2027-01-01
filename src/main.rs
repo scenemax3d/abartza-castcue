@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod border;
 mod capture;
+mod controls;
 mod preview;
 use capture::{Area as Region, Devices, Event, Session, folder};
 use eframe::egui::*;
@@ -188,11 +189,65 @@ struct App {
     started: Option<Instant>,
     saving: bool,
     closing: bool,
-    hot: bool,
+    controls: controls::Controls,
     error: String,
     last: Option<PathBuf>,
 }
 impl App {
+    fn toggle(&mut self, ctx: &Context, stop_only: bool) {
+        if self.saving {
+            return;
+        }
+        if let Some(session) = &self.session {
+            self.saving = true;
+            session.stop();
+        } else if self.controls.active() {
+            self.controls.cancel();
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        } else if !stop_only && self.image.is_none() && self.shot.is_none() {
+            if let Some(frame) = &self.border {
+                self.area = Some(frame.sync(false));
+            }
+            let area = self.area.unwrap_or_else(Region::screen);
+            self.error.clear();
+            self.last = None;
+            self.border = None;
+            self.desktop.sync(ctx, None);
+            self.camera.reset();
+            self.microphone.reset();
+            self.texture = None;
+            if self.controls.begin(area) {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            } else {
+                self.error = "Could not show the countdown. Recording did not start.".into();
+            }
+        }
+    }
+    fn handle_controls(&mut self, ctx: &Context) {
+        if let Some(action) = controls::take() {
+            self.toggle(ctx, matches!(action, controls::Action::Stop));
+        }
+        if self.controls.active() && ctx.input(|i| i.viewport().close_requested()) {
+            self.controls.cancel();
+            return;
+        }
+        if self.controls.ready() {
+            let area = self.area.unwrap_or_else(Region::screen);
+            self.border = border::Border::new(area, true).filter(|frame| frame.excluded);
+            self.session = Some(Session::start(
+                ctx.clone(),
+                area,
+                self.cam.clone(),
+                self.mic.clone(),
+                self.editor.placement,
+            ));
+            if self.border.is_none() && !self.controls.hot {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            }
+        }
+    }
+
     fn place(&mut self, ctx: &Context, area: Region) {
         CentralPanel::default()
             .frame(Frame::NONE.fill(INK))
@@ -435,15 +490,10 @@ impl App {
             }
             while let Ok(event) = session.events.try_recv() {
                 match event {
-                    Event::Started(hot) => {
-                        self.started = Some(Instant::now());
-                        self.hot = hot;
-                        if !hot {
-                            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                        }
-                    }
+                    Event::Started => self.started = Some(Instant::now()),
                     Event::Done(result) => {
                         self.session = None;
+                        self.border = None;
                         self.started = None;
                         self.saving = false;
                         match result {
@@ -464,20 +514,23 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.handle_controls(ctx);
         self.poll(ctx);
-        let busy = self.session.is_some();
-        if let Some(selected) = self.area
+        let counting = self.controls.active();
+        let busy = self.session.is_some() || counting;
+        if !busy
+            && let Some(selected) = self.area
             && self.image.is_none()
             && self.shot.is_none()
         {
-            if self.border.is_none() && !busy {
+            if self.border.is_none() {
                 self.border = border::Border::new(selected, false);
             }
             if let Some(frame) = &self.border {
-                self.area = Some(frame.sync(busy));
+                self.area = Some(frame.sync(false));
             }
             ctx.request_repaint_after(Duration::from_millis(40));
-        } else {
+        } else if !busy {
             self.border = None;
         }
         let live = self.excluded && self.border.as_ref().is_some_and(|f| f.excluded);
@@ -487,7 +540,7 @@ impl eframe::App for App {
         let area = self.area.unwrap_or_else(Region::screen);
         if let Some(session) = &self.session {
             session.feed.texture(ctx, &mut self.texture);
-        } else {
+        } else if !counting {
             if self.camera.sync(&self.cam, true) || self.camera.failed {
                 self.texture = None;
             }
@@ -514,12 +567,12 @@ impl eframe::App for App {
                 p.circle_stroke(pos2(43., 38.), 10., Stroke::new(3.0_f32, WHITE));
                 p.circle_filled(pos2(43., 38.), 5., WHITE);
                 label(&p, 72., 37., "CastCue", 25., INK);
-                if self.cam.is_some() || self.area.is_some() {
+                if self.cam.is_some() || self.area.is_some() || !self.controls.hot {
                     label(
                         &p,
                         205.,
                         38.,
-                        format!("{} × {}    •    Ctrl + Shift + F8 to stop", area.w, area.h),
+                        if self.controls.hot {format!("{} × {}    •    Ctrl + Shift + S", area.w, area.h)} else {"Ctrl + Shift + S unavailable • Use buttons".into()},
                         15.,
                         MUTED,
                     );
@@ -609,6 +662,8 @@ impl eframe::App for App {
                 });
                 let action = if self.saving {
                     "Saving..."
+                } else if counting {
+                    "Cancel countdown"
                 } else if busy {
                     "Stop recording"
                 } else {
@@ -631,34 +686,7 @@ impl eframe::App for App {
                 } else {
                     p.circle_filled(pos2(293., 455.), 8., WHITE);
                 }
-                if clicked && !self.saving {
-                    if let Some(s) = &self.session {
-                        self.saving = true;
-                        s.stop();
-                    } else {
-                        self.error.clear();
-                        self.last = None;
-                        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-                        self.camera.reset();
-                        self.microphone.reset();
-                        self.texture = None;
-                        self.desktop.sync(ctx, None);
-                        if let Some(frame) = &self.border {
-                            if frame.excluded {
-                                frame.sync(true);
-                            } else {
-                                self.border = None;
-                            }
-                        }
-                        self.session = Some(Session::start(
-                            ctx.clone(),
-                            area,
-                            self.cam.clone(),
-                            self.mic.clone(),
-                            self.editor.placement,
-                        ));
-                    }
-                }
+                if clicked { self.toggle(ctx,false); }
                 let status = r(20., 491., 760., 34.);
                 if self.camera.failed && self.cam.is_some() {
                     let hint = if preview::camera_busy(&self.camera.detail) {
@@ -690,18 +718,20 @@ impl eframe::App for App {
                             "Recording   {:02}:{:02}    •    {}",
                             t.elapsed().as_secs() / 60,
                             t.elapsed().as_secs() % 60,
-                            if self.hot {
-                                "Ctrl + Shift + F8 to stop"
+                            if self.controls.hot {
+                                "Ctrl + Shift + S to stop"
                             } else {
                                 "Use the stop button"
                             }
                         ),
+                        None if counting => "Click the countdown to cancel.".into(),
                         None if busy => "Starting capture...".into(),
                         None if self.area.is_some() => "Drag the size label to move the frame. Pull an edge or corner to resize.".into(),
                         None if self.cam.is_some() => {
                             "Drag your camera to move it. Pull any corner to resize.".into()
                         }
-                        None => "CastCue will minimize. Press Ctrl + Shift + F8 to stop.".into(),
+                        None if self.controls.hot => "Ctrl + Shift + S to start or stop   •   5 second countdown".into(),
+                        None => "Use the frame button to stop recording.".into(),
                     };
                     center(&p, status, &msg, 15., MUTED);
                 }
@@ -757,6 +787,7 @@ fn main() -> eframe::Result {
             });
             let mut app = App {
                 excluded: border::exclude(cc),
+                controls: controls::Controls::new(ctx),
                 ..Default::default()
             };
             app.refresh(ctx);
