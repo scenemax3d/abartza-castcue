@@ -1,0 +1,714 @@
+#![windows_subsystem = "windows"]
+mod capture;
+mod preview;
+use capture::{Area as Region, Devices, Event, Session, folder};
+use eframe::egui::*;
+use std::{
+    path::PathBuf,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+const INK: Color32 = Color32::from_rgb(38, 34, 70);
+const MUTED: Color32 = Color32::from_rgb(103, 99, 130);
+const VIOLET: Color32 = Color32::from_rgb(94, 65, 210);
+const BG: Color32 = Color32::from_rgb(247, 246, 253);
+const LILAC: Color32 = Color32::from_rgb(232, 226, 255);
+const WHITE: Color32 = Color32::WHITE;
+fn r(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect::from_min_size(pos2(x, y), vec2(w, h))
+}
+fn label(p: &Painter, x: f32, y: f32, s: impl ToString, size: f32, color: Color32) {
+    p.text(
+        pos2(x, y),
+        Align2::LEFT_CENTER,
+        s,
+        FontId::proportional(size),
+        color,
+    );
+}
+fn center(p: &Painter, rect: Rect, s: &str, size: f32, color: Color32) {
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        s,
+        FontId::proportional(size),
+        color,
+    );
+}
+fn button(ui: &mut Ui, rect: Rect, s: &str, bg: Color32, fg: Color32) -> bool {
+    let a = ui
+        .interact(rect, ui.id().with(s), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    ui.painter().rect_filled(
+        rect,
+        12,
+        if a.hovered() {
+            bg.gamma_multiply(0.91)
+        } else {
+            bg
+        },
+    );
+    center(
+        ui.painter(),
+        rect,
+        s,
+        if rect.height() > 50. { 19. } else { 15. },
+        fg,
+    );
+    a.clicked()
+}
+fn landscape(p: &Painter, area: Region, camera: bool) {
+    let frame = r(40., 105., 400., 225.);
+    p.rect_filled(frame, 16, Color32::from_rgb(196, 222, 255));
+    let sun = pos2(321., 182.);
+    p.circle_filled(sun, 39., Color32::from_rgb(255, 210, 96));
+    for x in [-12., 12.] {
+        p.circle_filled(sun + vec2(x, -1.), 3., INK);
+    }
+    p.add(Shape::line(
+        (-7..=7)
+            .map(|i| sun + vec2(i as f32, 12. - (i * i) as f32 * 0.09))
+            .collect(),
+        Stroke::new(2.3_f32, INK),
+    ));
+    for (x, y) in [(113., 178.), (202., 149.), (390., 209.)] {
+        p.rect_filled(r(x - 28., y, 56., 13.), 7, WHITE);
+        p.circle_filled(pos2(x - 8., y), 13., WHITE);
+        p.circle_filled(pos2(x + 8., y), 9., WHITE);
+    }
+    for (k, color) in [
+        Color32::from_rgb(164, 160, 245),
+        Color32::from_rgb(117, 102, 221),
+        Color32::from_rgb(79, 61, 174),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut mesh = Mesh::default();
+        for i in 0..=200 {
+            let t = i as f32 / 200.;
+            let x = 40. + 400. * t;
+            let y = 241. + k as f32 * 26. + (t * 5.5 + k as f32 * 2.7).cos() * 22.;
+            let d = (16. - (x - 40.).min(440. - x)).max(0.);
+            mesh.colored_vertex(pos2(x, y), color);
+            mesh.colored_vertex(pos2(x, 314. + (256. - d * d).sqrt()), color);
+            if i > 0 {
+                let j = i * 2;
+                mesh.add_triangle(j - 2, j - 1, j);
+                mesh.add_triangle(j, j - 1, j + 1);
+            }
+        }
+        p.add(mesh);
+    }
+    let screen = Region::screen();
+    let f = |x, y| {
+        pos2(
+            40. + 400. * x as f32 / screen.w as f32,
+            105. + 225. * y as f32 / screen.h as f32,
+        )
+    };
+    let region = Rect::from_min_max(f(area.x, area.y), f(area.x + area.w, area.y + area.h));
+    if area != screen && !camera {
+        p.rect_stroke(region, 3, Stroke::new(2.0_f32, WHITE), StrokeKind::Inside);
+    }
+    if camera {
+        return;
+    }
+    let tag = r(54., 119., 114., 28.);
+    p.rect_filled(tag, 9, INK);
+    center(p, tag, &area.size().replace('x', " × "), 14., WHITE);
+}
+fn device(ui: &mut Ui, y: f32, name: &str, items: &[String], choice: &mut Option<String>) {
+    let p = ui.painter();
+    let c = pos2(491., y);
+    p.circle_filled(c, 17., LILAC);
+    if name == "Camera" {
+        p.rect_filled(
+            Rect::from_center_size(c - vec2(2., 0.), vec2(13., 11.)),
+            3,
+            VIOLET,
+        );
+        p.add(Shape::convex_polygon(
+            vec![c + vec2(4., 0.), c + vec2(10., -5.), c + vec2(10., 5.)],
+            VIOLET,
+            Stroke::NONE,
+        ));
+    } else {
+        p.rect_filled(
+            Rect::from_center_size(c - vec2(0., 3.), vec2(8., 13.)),
+            4,
+            VIOLET,
+        );
+        p.add(Shape::line(
+            (0..=16)
+                .map(|i| {
+                    let a = i as f32 * std::f32::consts::PI / 16.;
+                    c + vec2(a.cos(), a.sin()) * 7.
+                })
+                .collect(),
+            Stroke::new(1.7_f32, VIOLET),
+        ));
+        p.line_segment(
+            [c + vec2(0., 7.), c + vec2(0., 11.)],
+            Stroke::new(2.0_f32, VIOLET),
+        );
+    }
+    label(p, 518., y, name, 18., INK);
+    ui.scope_builder(
+        UiBuilder::new().max_rect(r(482., y + 27., 282., 46.)),
+        |ui| {
+            ui.spacing_mut().interact_size.y = 41.;
+            ui.spacing_mut().button_padding.x = 12.;
+            ui.style_mut().override_text_style = Some(TextStyle::Body);
+            ComboBox::from_id_salt(name)
+                .width(282.)
+                .truncate()
+                .selected_text(choice.as_deref().unwrap_or("Off"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(choice, None, "Off");
+                    for item in items {
+                        ui.selectable_value(choice, Some(item.clone()), item);
+                    }
+                })
+                .response
+                .on_hover_text(choice.as_deref().unwrap_or("Off"));
+        },
+    );
+}
+#[derive(Default)]
+struct App {
+    camera: preview::Preview,
+    microphone: preview::Preview,
+    editor: preview::Editor,
+    texture: Option<TextureHandle>,
+    placing: Option<preview::Placement>,
+    devices: Devices,
+    cam: Option<String>,
+    mic: Option<String>,
+    area: Option<Region>,
+    scan: Option<mpsc::Receiver<Result<Devices, String>>>,
+    shot: Option<mpsc::Receiver<Result<ColorImage, String>>>,
+    image: Option<TextureHandle>,
+    anchor: Option<Pos2>,
+    session: Option<Session>,
+    started: Option<Instant>,
+    saving: bool,
+    closing: bool,
+    hot: bool,
+    error: String,
+    last: Option<PathBuf>,
+}
+impl App {
+    fn place(&mut self, ctx: &Context, area: Region) {
+        CentralPanel::default()
+            .frame(Frame::NONE.fill(INK))
+            .show(ctx, |ui| {
+                let bounds = ui.max_rect();
+                let screen = Region::screen();
+                let scale = bounds.size() / vec2(screen.w as f32, screen.h as f32);
+                let canvas = Rect::from_min_size(
+                    bounds.min + vec2(area.x as f32, area.y as f32) * scale,
+                    vec2(area.w as f32, area.h as f32) * scale,
+                );
+                let uv = Rect::from_min_max(
+                    (canvas.min.to_vec2() / bounds.size()).to_pos2(),
+                    (canvas.max.to_vec2() / bounds.size()).to_pos2(),
+                );
+                ui.painter()
+                    .image(self.image.as_ref().unwrap().id(), canvas, uv, WHITE);
+                self.editor
+                    .draw(ui, canvas, area, self.texture.as_ref(), true);
+                let middle = bounds.center().x;
+                let y = if self.editor.placement.y > 0.5 {
+                    18.
+                } else {
+                    bounds.bottom() - 74.
+                };
+                let bar = r(middle - 285., y, 570., 56.);
+                ui.painter().rect_filled(bar, 16, INK);
+                label(
+                    ui.painter(),
+                    bar.left() + 15.,
+                    y + 28.,
+                    "Drag to move  •  Pull a corner to resize",
+                    15.,
+                    WHITE,
+                );
+                let cancel = ctx.input(|i| i.key_pressed(Key::Escape))
+                    || button(
+                        ui,
+                        r(middle + 13., y + 8., 122., 40.),
+                        "Cancel",
+                        LILAC,
+                        VIOLET,
+                    );
+                let done = ctx.input(|i| i.key_pressed(Key::Enter))
+                    || button(
+                        ui,
+                        r(middle + 145., y + 8., 130., 40.),
+                        "Done",
+                        VIOLET,
+                        WHITE,
+                    );
+                if cancel || done {
+                    if cancel {
+                        self.editor.placement = self.placing.unwrap();
+                    }
+                    self.placing = None;
+                    self.image = None;
+                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                }
+            });
+    }
+    fn meter(&self, p: &Painter) {
+        let level = if let Some(s) = &self.session {
+            s.feed.level()
+        } else {
+            self.microphone.feed.level()
+        };
+        if self.microphone.failed {
+            label(p, 634., 125., "Mic unavailable", 14., Color32::DARK_RED);
+            return;
+        }
+        for i in 0..18 {
+            let col = if level.is_none_or(|db| db <= -60. + i as f32 * 3.33) {
+                LILAC
+            } else if i >= 17 {
+                Color32::from_rgb(235, 69, 87)
+            } else if i >= 15 {
+                Color32::from_rgb(245, 173, 49)
+            } else {
+                Color32::from_rgb(35, 178, 140)
+            };
+            p.rect_filled(r(634. + i as f32 * 7., 118., 5., 15.), 2, col);
+        }
+    }
+    fn refresh(&mut self, ctx: &Context) {
+        let (tx, rx) = mpsc::channel();
+        self.scan = Some(rx);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(capture::devices());
+            ctx.request_repaint();
+        });
+    }
+    fn pick(&mut self, ctx: &Context) {
+        let (tx, rx) = mpsc::channel();
+        self.shot = Some(rx);
+        let ctx = ctx.clone();
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(450));
+            let _ = tx.send(capture::snapshot());
+            ctx.request_repaint();
+        });
+    }
+    fn select(&mut self, ctx: &Context) {
+        ctx.set_cursor_icon(CursorIcon::Crosshair);
+        let p = ctx.layer_painter(LayerId::background());
+        let bounds = ctx.screen_rect();
+        p.image(
+            self.image.as_ref().unwrap().id(),
+            bounds,
+            r(0., 0., 1., 1.),
+            WHITE,
+        );
+        let (down, up, pos, esc) = ctx.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_released(),
+                i.pointer.interact_pos(),
+                i.key_pressed(Key::Escape) || i.pointer.secondary_clicked(),
+            )
+        });
+        if down {
+            self.anchor = pos;
+        }
+        let mut finish = esc;
+        if let (Some(a), Some(b)) = (self.anchor, pos) {
+            let rect = Rect::from_two_pos(a, b).intersect(bounds);
+            let s = Region::screen();
+            let scale = vec2(s.w as f32 / bounds.width(), s.h as f32 / bounds.height());
+            let area = Region {
+                x: (rect.left() * scale.x) as i32,
+                y: (rect.top() * scale.y) as i32,
+                w: (rect.width() * scale.x) as i32 & !1,
+                h: (rect.height() * scale.y) as i32 & !1,
+            };
+            for region in [
+                Rect::from_min_max(bounds.min, pos2(bounds.right(), rect.top())),
+                Rect::from_min_max(pos2(0., rect.bottom()), bounds.max),
+                r(0., rect.top(), rect.left(), rect.height()),
+                r(
+                    rect.right(),
+                    rect.top(),
+                    bounds.right() - rect.right(),
+                    rect.height(),
+                ),
+            ] {
+                p.rect_filled(region, 0, Color32::from_black_alpha(130));
+            }
+            p.rect_stroke(rect, 2, Stroke::new(2.0_f32, WHITE), StrokeKind::Outside);
+            center(&p, rect, &area.size(), 20., WHITE);
+            if up && !esc {
+                if area.w >= 64 && area.h >= 64 {
+                    self.area = Some(area);
+                    finish = true;
+                }
+                self.anchor = None;
+            }
+        } else {
+            p.rect_filled(bounds, 0, Color32::from_black_alpha(65));
+            let hint = Rect::from_center_size(pos2(bounds.center().x, 55.), vec2(475., 50.));
+            p.rect_filled(hint, 14, INK);
+            center(
+                &p,
+                hint,
+                "Drag to select an area   •   Esc to cancel",
+                19.,
+                WHITE,
+            );
+        }
+        if finish {
+            self.anchor = None;
+            self.image = None;
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        }
+    }
+    fn poll(&mut self, ctx: &Context) {
+        if let Some(Ok(result)) = self.scan.as_ref().map(|rx| rx.try_recv()) {
+            self.scan = None;
+            match result {
+                Ok(d) => {
+                    self.cam = self.cam.take().filter(|v| d.cams.contains(v));
+                    self.mic = self.mic.take().filter(|m| d.mics.contains(m));
+                    self.devices = d;
+                }
+                Err(e) => self.error = e,
+            }
+        }
+        if let Some(Ok(result)) = self.shot.as_ref().map(|rx| rx.try_recv()) {
+            self.shot = None;
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            if let Ok(img) = result {
+                self.image = Some(ctx.load_texture("desktop", img, TextureOptions::LINEAR));
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+            } else {
+                self.placing = None;
+                self.error = result.unwrap_err();
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+        if let Some(session) = &self.session {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.closing = true;
+                self.saving = true;
+                session.stop();
+            }
+            while let Ok(event) = session.events.try_recv() {
+                match event {
+                    Event::Started(hot) => {
+                        self.started = Some(Instant::now());
+                        self.hot = hot;
+                        if !hot {
+                            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        }
+                    }
+                    Event::Done(result) => {
+                        self.session = None;
+                        self.started = None;
+                        self.saving = false;
+                        match result {
+                            Ok(path) => self.last = Some(path),
+                            Err(e) => self.error = e,
+                        }
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                        if self.closing {
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+impl eframe::App for App {
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.poll(ctx);
+        let area = self.area.unwrap_or_else(Region::screen);
+        let busy = self.session.is_some();
+        if let Some(session) = &self.session {
+            session.feed.texture(ctx, &mut self.texture);
+        } else {
+            if self.camera.sync(&self.cam, true) || self.camera.failed {
+                self.texture = None;
+            }
+            self.microphone.sync(&self.mic, false);
+            self.camera.feed.texture(ctx, &mut self.texture);
+        }
+        if self.cam.is_some() || self.mic.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(40));
+        }
+        if self.image.is_some() {
+            if self.placing.is_some() {
+                self.place(ctx, area);
+            } else {
+                self.select(ctx);
+            }
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
+        CentralPanel::default()
+            .frame(Frame::NONE.fill(BG))
+            .show(ctx, |ui| {
+                let p = ui.painter().clone();
+                p.rect_filled(r(24., 19., 38., 38.), 13, VIOLET);
+                p.circle_stroke(pos2(43., 38.), 10., Stroke::new(3.0_f32, WHITE));
+                p.circle_filled(pos2(43., 38.), 5., WHITE);
+                label(&p, 72., 37., "CastCue", 25., INK);
+                if self.cam.is_some() {
+                    label(
+                        &p,
+                        205.,
+                        38.,
+                        format!("{} × {}    •    Ctrl + Shift + F8 to stop", area.w, area.h),
+                        15.,
+                        MUTED,
+                    );
+                }
+                if button(ui, r(617., 18., 159., 40.), "My recordings", LILAC, VIOLET)
+                    && (std::fs::create_dir_all(folder()).is_err()
+                        || std::process::Command::new("explorer.exe")
+                            .arg(folder())
+                            .spawn()
+                            .is_err())
+                {
+                    self.error = "Couldn't open the recordings folder.".into();
+                }
+                p.rect_filled(r(24., 88., 432., 315.), 21, WHITE);
+                p.rect_filled(r(470., 88., 306., 315.), 21, WHITE);
+                landscape(&p, area, self.cam.is_some());
+                if self.cam.is_some() {
+                    let frame = r(40., 105., 400., 225.);
+                    let size = vec2(area.w as f32, area.h as f32);
+                    let canvas = Rect::from_center_size(
+                        frame.center(),
+                        size * (400. / size.x).min(225. / size.y),
+                    );
+                    let shade = Color32::from_black_alpha(170);
+                    for side in [
+                        Rect::from_min_max(frame.min, pos2(canvas.left(), frame.bottom())),
+                        Rect::from_min_max(pos2(canvas.right(), frame.top()), frame.max),
+                        Rect::from_min_max(frame.min, pos2(frame.right(), canvas.top())),
+                        Rect::from_min_max(pos2(frame.left(), canvas.bottom()), frame.max),
+                    ] {
+                        p.rect_filled(side, 2, shade);
+                    }
+                    self.editor
+                        .draw(ui, canvas, area, self.texture.as_ref(), !busy);
+                }
+                if self.mic.is_some() {
+                    self.meter(&p);
+                }
+
+                ui.add_enabled_ui(!busy && self.shot.is_none(), |ui| {
+                    let active = self.area.is_none();
+                    if button(
+                        ui,
+                        r(40., 345., 193., 42.),
+                        "Full screen",
+                        if active { VIOLET } else { BG },
+                        if active { WHITE } else { INK },
+                    ) {
+                        self.area = None;
+                    }
+                    if button(
+                        ui,
+                        r(247., 345., 193., 42.),
+                        if active { "Select area" } else { "Change area" },
+                        if active { BG } else { VIOLET },
+                        if active { INK } else { WHITE },
+                    ) {
+                        self.pick(ctx);
+                    }
+                    device(ui, 125., "Microphone", &self.devices.mics, &mut self.mic);
+                    device(ui, 232., "Camera", &self.devices.cams, &mut self.cam);
+                    if self.cam.is_some() {
+                        if button(
+                            ui,
+                            r(482., 307., 282., 34.),
+                            if self.camera.failed {
+                                "Camera unavailable • Retry"
+                            } else {
+                                "Place camera on screen"
+                            },
+                            LILAC,
+                            VIOLET,
+                        ) {
+                            if self.camera.failed {
+                                self.camera.reset();
+                            } else {
+                                self.placing = Some(self.editor.placement);
+                                self.pick(ctx);
+                            }
+                        }
+                    } else {
+                        label(&p, 483., 323., "Add your face to the video", 14., MUTED);
+                    }
+                    if button(
+                        ui,
+                        r(482., 349., 282., 38.),
+                        if self.scan.is_some() {
+                            "Finding devices..."
+                        } else {
+                            "Refresh devices"
+                        },
+                        BG,
+                        VIOLET,
+                    ) && self.scan.is_none()
+                    {
+                        self.camera.reset();
+                        self.microphone.reset();
+                        self.refresh(ctx);
+                    }
+                });
+                let action = if self.saving {
+                    "Saving..."
+                } else if busy {
+                    "Stop recording"
+                } else {
+                    "Start recording"
+                };
+                let rect = r(255., 426., 290., 58.);
+                let clicked = button(
+                    ui,
+                    rect,
+                    action,
+                    if busy {
+                        Color32::from_rgb(195, 45, 74)
+                    } else {
+                        VIOLET
+                    },
+                    WHITE,
+                );
+                if busy {
+                    p.rect_filled(r(286., 448., 14., 14.), 3, WHITE);
+                } else {
+                    p.circle_filled(pos2(293., 455.), 8., WHITE);
+                }
+                if clicked && !self.saving {
+                    if let Some(s) = &self.session {
+                        self.saving = true;
+                        s.stop();
+                    } else {
+                        self.error.clear();
+                        self.last = None;
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                        self.camera.reset();
+                        self.microphone.reset();
+                        self.texture = None;
+                        self.session = Some(Session::start(
+                            ctx.clone(),
+                            area,
+                            self.cam.clone(),
+                            self.mic.clone(),
+                            self.editor.placement,
+                        ));
+                    }
+                }
+                let status = r(20., 491., 760., 34.);
+                if !self.error.is_empty() {
+                    let short: String = self.error.chars().take(93).collect();
+                    center(&p, status, &short, 14., Color32::from_rgb(172, 39, 62));
+                    ui.interact(status, Id::new("error"), Sense::hover())
+                        .on_hover_text(&self.error);
+                } else if let Some(path) = &self.last {
+                    if button(
+                        ui,
+                        r(249., 493., 302., 34.),
+                        "Saved!   Play your recording",
+                        LILAC,
+                        VIOLET,
+                    ) {
+                        let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+                    }
+                } else {
+                    let msg = match self.started {
+                        Some(t) => format!(
+                            "Recording   {:02}:{:02}    •    {}",
+                            t.elapsed().as_secs() / 60,
+                            t.elapsed().as_secs() % 60,
+                            if self.hot {
+                                "Ctrl + Shift + F8 to stop"
+                            } else {
+                                "Use the stop button"
+                            }
+                        ),
+                        None if busy => "Starting capture...".into(),
+                        None if self.cam.is_some() => {
+                            "Drag your camera to move it. Pull any corner to resize.".into()
+                        }
+                        None => "CastCue will minimize. Press Ctrl + Shift + F8 to stop.".into(),
+                    };
+                    center(&p, status, &msg, 15., MUTED);
+                }
+            });
+    }
+}
+fn icon() -> IconData {
+    let mut rgba = Vec::new();
+    for y in 0..64 {
+        for x in 0..64 {
+            let radius = ((x as f32 - 31.5).powi(2) + (y as f32 - 31.5).powi(2)).sqrt();
+            let color = if radius > 31.5 {
+                Color32::TRANSPARENT
+            } else if radius < 9. || (15. ..20.).contains(&radius) {
+                WHITE
+            } else {
+                VIOLET
+            };
+            rgba.extend(color.to_array());
+        }
+    }
+    IconData {
+        rgba,
+        width: 64,
+        height: 64,
+    }
+}
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_icon(icon())
+            .with_inner_size([800., 546.])
+            .with_resizable(false)
+            .with_maximize_button(false),
+        centered: true,
+        multisampling: 4,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "CastCue",
+        options,
+        Box::new(|cc| {
+            let ctx = &cc.egui_ctx;
+            ctx.set_visuals(Visuals::light());
+            ctx.style_mut(|s| {
+                s.text_styles
+                    .insert(TextStyle::Body, FontId::proportional(15.));
+                s.visuals.widgets.inactive.bg_fill = BG;
+                s.visuals.widgets.inactive.weak_bg_fill = BG;
+                s.visuals.widgets.inactive.fg_stroke.color = INK;
+                s.visuals.widgets.inactive.corner_radius = 10.into();
+                s.visuals.selection.bg_fill = LILAC;
+            });
+            let mut app = App::default();
+            app.refresh(ctx);
+            Ok(Box::new(app))
+        }),
+    )
+}

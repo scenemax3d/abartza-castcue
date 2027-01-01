@@ -1,0 +1,43 @@
+# CastCue
+
+A small native Windows recorder built with Rust, eframe and FFmpeg.
+
+![CastCue main window](castcue.png)
+
+## Record your first video
+
+1. Choose **Full screen** for the primary display, or **Select area** and drag over a frozen view of it. Press Esc to cancel. Select at least 64 × 64 pixels. The landscape on the home screen shows the crop position.
+2. Choose a microphone and camera if you want them. Both start off. Refresh devices after plugging something in. The microphone meter responds to sound. Green indicates normal levels, amber is loud and red is near clipping. The camera starts in the lower right. Drag it to move it or pull any corner to resize.
+3. For precise placement, click **Place camera on screen**. Drag over the desktop snapshot inside the recording area. Press Enter to accept or Esc to undo. The camera uses a centered 16:9 crop. Position and size are fixed when recording starts.
+4. Click **Start recording**. CastCue minimizes. Press **Ctrl + Shift + F8** to finish, or restore CastCue from the taskbar and click **Stop recording**.
+5. Click **Play your recording** or open **My recordings** to see the MP4 files in the CastCue folder under Windows Videos.
+
+![Camera placement with a synthetic test pattern and microphone tone](preview.png)
+
+Selecting a device starts live monitoring immediately and keeps it active after recording stops. Select **Off** or close CastCue to release it. Restore the window while recording to see the live meter and camera. The restored window will appear in the recording if it overlaps the capture area.
+
+CastCue records one primary display region, one optional microphone and one optional camera. It does not capture speaker audio or broadcast. The screen picker holds a temporary screenshot in memory. If a device fails, check Windows camera or microphone permissions and close other apps using that device.
+
+## Run from source
+
+Install Rust for Windows with MSVC build tools. Run `cargo run --release` from this folder. The executable is target/release/castcue.exe.
+
+FFmpeg needs gdigrab, dshow, libx264 and AAC. Set CASTCUE_FFMPEG to the full path of a trusted executable to override detection. Otherwise the app checks for ffmpeg.exe beside CastCue, the installed Python 3.9 imageio-ffmpeg 7.1 binary on this PC, then ffmpeg.exe on PATH. Python itself is not required.
+
+Run **cargo test --release -- --include-ignored** to check device parsing and encode and decode four synthetic source combinations. These tests never open physical devices. Check real hardware separately by recording a clap on camera with the intended microphone, then reviewing synchronization at the start and end of a longer clip.
+
+## Capture design and OBS findings
+
+[OBS display capture](https://github.com/obsproject/obs-studio/blob/master/plugins/win-capture/duplicator-monitor-capture.c) supports DXGI desktop duplication and Windows Graphics Capture. OBS also has separate [DirectShow camera](https://github.com/obsproject/obs-studio/blob/master/plugins/win-dshow/win-dshow.cpp) and [WASAPI audio](https://github.com/obsproject/obs-studio/blob/master/plugins/win-wasapi/win-wasapi.cpp) plugins. The useful design lesson is to keep input selection independent of output transport. CastCue implements its own controls and process management in Rust.
+
+For the first version, [FFmpeg Windows input devices](https://ffmpeg.org/ffmpeg-devices.html) handle capture. The picker converts a drag to primary-monitor pixels and rounds dimensions down to even values for YUV 4:2:0. The recorder passes the offsets and size to gdigrab at 30 fps. A single DirectShow input opens the chosen camera and microphone together. FFmpeg scales the camera proportionally and overlays it, resamples microphone audio, then writes H.264 and optional AAC into fragmented MP4. While idle, separate FFmpeg processes supply the camera preview and peak meter. CastCue releases these devices before opening the recording session. During recording, the same FFmpeg process outputs the MP4, a 15 fps RGB preview and audio peak metadata. The worker sends q to finish cleanly. Test CPU load on high-resolution screens before adding faster capture or hardware encoding.
+
+## Streaming plan
+
+[OBS RTMP output](https://github.com/obsproject/obs-studio/blob/master/plugins/obs-outputs/rtmp-stream.c) handles connection and queued media separately from rendering. For CastCue, keep the same capture and composition settings. Add a separate live output with an explicit Go live action, connection status, reconnect handling and an independent stop control. Keep local recording usable if the connection drops.
+
+- **YouTube Live** — use the ingest address and stream key from Live Control Room. Start with RTMPS, FLV, H.264, AAC, constant bitrate and two-second keyframes. For 30 fps this means a 60-frame GOP. Choose bitrate by resolution using [YouTube encoder guidance](https://support.google.com/youtube/answer/2853702?hl=en). The local recording quality settings are unsuitable for constant bitrate.
+- **Twitch** — use the selected ingest endpoint with the app path and channel stream key. Start with bandwidthtest=true to check the connection in Twitch Inspector without going live. See [Twitch broadcasting documentation](https://dev.twitch.tv/docs/video-broadcast/).
+- **Other destinations** — support custom ingest addresses for accounts that provide encoder access. Check each platform's eligibility and encoder settings before exposing a preset.
+
+Keep stream keys out of command lines, logs and saved projects. A future implementation can pipe encoded FLV to an in-process publisher that handles the stream key. No service was connected or tested in this version.
