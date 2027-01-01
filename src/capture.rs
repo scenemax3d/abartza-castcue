@@ -154,17 +154,19 @@ fn encode(
     computer: bool,
     file: &Path,
 ) {
-    let mut filters = Vec::new();
     let screen = usize::from(cam.is_some() || mic);
     let system = screen + 1;
+    // Keep the graphs independent. Waiting for an audio packet in the same
+    // graph stalls gdigrab and forces the CFR encoder to duplicate frames.
     if let Some(place) = cam {
-        filters.push(preview::camera_filter(place.pixels(a)));
+        c.args(["-filter_complex", &preview::camera_filter(place.pixels(a))]);
     }
     if computer && mic {
-        filters.push(format!("[0:a]{}[voice];[voice][{system}:a]amix=inputs=2:normalize=0,alimiter=limit=0.95:level=0[mixed]",preview::METER));
-    }
-    if !filters.is_empty() {
-        c.args(["-filter_complex", &filters.join(";")]);
+        let mix = format!(
+            "[0:a]{}[voice];[voice][{system}:a]amix=inputs=2:normalize=0,alimiter=limit=0.95:level=0[mixed]",
+            preview::METER
+        );
+        c.args(["-filter_complex", &mix]);
     }
     c.args([
         "-map",
@@ -289,6 +291,9 @@ fn record_command(
         inputs.push(format!("video={v}"))
     }
     if let Some(m) = mic {
+        // Keep DirectShow from delivering the microphone in large bursts
+        // that stall the camera sharing its input.
+        c.args(["-audio_buffer_size", "50"]);
         inputs.push(format!("audio={m}"))
     }
     if !inputs.is_empty() {
@@ -523,6 +528,41 @@ fn segment(
 mod tests {
     use super::*;
     #[test]
+    fn camera_overlay_does_not_wait_for_audio_mixing() {
+        let mut c = command();
+        let area = Area {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        encode(
+            &mut c,
+            area,
+            Some(Placement::default()),
+            true,
+            true,
+            Path::new("clip.mp4"),
+        );
+        let args: Vec<_> = c.get_args().collect();
+        let graphs: Vec<_> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "-filter_complex")
+            .map(|pair| pair[1].to_string_lossy())
+            .collect();
+        assert_eq!(graphs.len(), 2);
+        assert!(
+            graphs
+                .iter()
+                .any(|g| g.contains("overlay=") && !g.contains("amix="))
+        );
+        assert!(
+            graphs
+                .iter()
+                .any(|g| g.contains("amix=") && !g.contains("overlay="))
+        );
+    }
+    #[test]
     #[ignore = "requires FFmpeg with lavfi, x264 and AAC"]
     fn joins_audio_and_video_in_order() {
         let root = std::env::temp_dir().join(format!(
@@ -618,6 +658,13 @@ mod tests {
             let args: Vec<_> = c.get_args().collect();
             let index = |name: &str| args.iter().position(|v| *v == name).unwrap();
             assert!(index("dshow") < index("gdigrab"));
+            if mic.is_some() {
+                let buffer = index("-audio_buffer_size");
+                assert!(buffer < index("-i"));
+                assert_eq!(args[buffer + 1], "50");
+            } else {
+                assert!(!args.iter().any(|a| *a == "-audio_buffer_size"));
+            }
             assert_eq!(args[index("-fps_mode") + 1], "cfr");
             assert_eq!(args[index("-r") + 1], "30");
         }
