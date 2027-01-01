@@ -114,6 +114,14 @@ impl Drop for Store {
 mod tests {
     use super::*;
     #[test]
+    fn old_audio_settings_enable_echo_cancellation() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"gains":{"microphone":6,"computer":-6}}"#).unwrap();
+        assert!(settings.gains.echo_cancel);
+        assert_eq!(settings.gains.microphone, 6);
+        assert_eq!(settings.gains.computer, -6);
+    }
+    #[test]
     fn remembers_changes_even_when_closed_during_a_drag() {
         let path = std::env::temp_dir().join(format!(
             "castcue-settings-{}-{}.json",
@@ -129,7 +137,10 @@ mod tests {
         let mut store = Store::open(path.clone(), screen);
         assert!(store.current.computer_sound);
         let settings = Settings {
-            gains: crate::mixer::Gains::VOICE_FIRST,
+            gains: crate::mixer::Gains {
+                echo_cancel: false,
+                ..crate::mixer::Gains::VOICE_FIRST
+            },
             camera: Some("Camera".into()),
             microphone: Some("Mic".into()),
             computer_sound: false,

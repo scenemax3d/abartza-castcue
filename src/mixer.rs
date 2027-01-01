@@ -12,16 +12,27 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Default, Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Gains {
     pub microphone: i32,
     pub computer: i32,
+    pub echo_cancel: bool,
+}
+impl Default for Gains {
+    fn default() -> Self {
+        Self {
+            microphone: 0,
+            computer: 0,
+            echo_cancel: true,
+        }
+    }
 }
 impl Gains {
     pub const VOICE_FIRST: Self = Self {
         microphone: 6,
         computer: -6,
+        echo_cancel: true,
     };
     pub fn clamp(&mut self) {
         self.microphone = self.microphone.clamp(-30, 18);
@@ -262,11 +273,24 @@ impl Check {
             MUTED,
         );
         if button(ui, r(28., 463., 157., 52.), "Voice first", LILAC, VIOLET) {
-            *gains = Gains::VOICE_FIRST;
+            *gains = Gains {
+                echo_cancel: gains.echo_cancel,
+                ..Gains::VOICE_FIRST
+            };
         }
         if button(ui, r(197., 463., 132., 52.), "Reset", WHITE, INK) {
-            *gains = Gains::default();
+            *gains = Gains {
+                echo_cancel: gains.echo_cancel,
+                ..Gains::default()
+            };
         }
+        ui.scope_builder(UiBuilder::new().max_rect(r(350., 463., 245., 52.)), |ui| {
+            ui.spacing_mut().interact_size.y = 52.;
+            ui.spacing_mut().icon_width = 20.;
+            ui.spacing_mut().icon_spacing = 8.;
+            ui.checkbox(&mut gains.echo_cancel, RichText::new("Reduce speaker echo").size(16.).color(INK))
+                .on_hover_text("When your mic and Computer sound are both on, remove speaker pickup from the mic while saving. The meters show levels before cleanup.");
+        });
         button(ui, r(602., 463., 170., 52.), "Done", VIOLET, WHITE)
             || ui.input(|i| i.key_pressed(Key::Escape))
     }

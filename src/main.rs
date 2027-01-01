@@ -2,6 +2,7 @@
 mod border;
 mod capture;
 mod controls;
+mod echo;
 mod mixer;
 mod preview;
 mod settings;
@@ -746,7 +747,11 @@ impl eframe::App for App {
                     }
                 });
                 let action = if self.saving {
-                    "Saving..."
+                    if self.gains.echo_cancel && self.mic.is_some() && self.computer_sound {
+                        "Reducing echo..."
+                    } else {
+                        "Saving..."
+                    }
                 } else if counting {
                     "Cancel countdown"
                 } else if busy {

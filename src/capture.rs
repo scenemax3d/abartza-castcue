@@ -166,7 +166,8 @@ fn encode(
     let voice = format!("{},volume={}dB", preview::METER, gains.microphone);
     let playback = format!("volume={}dB", gains.computer);
     let limiter = "alimiter=limit=0.95:level=0";
-    if computer && mic {
+    let clean = computer && mic && gains.echo_cancel;
+    if computer && mic && !clean {
         let mix = format!(
             "[0:a]{voice}[voice];[{system}:a]{playback}[pc];[voice][pc]amix=inputs=2:normalize=0,{limiter}[mixed]"
         );
@@ -183,6 +184,7 @@ fn encode(
         },
     ]);
     match (mic, computer) {
+        (true, true) if clean => {}
         (true, true) => {
             c.args(["-map", "[mixed]"]);
         }
@@ -199,7 +201,7 @@ fn encode(
         }
         (false, false) => {}
     }
-    if mic || computer {
+    if (mic || computer) && !clean {
         c.args(["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k"]);
     }
     c.args([
@@ -225,6 +227,34 @@ fn encode(
         "pipe:2",
     ])
     .arg(file);
+    if clean {
+        // Separate lossless inputs keep the playback reference independent of
+        // both gain sliders. Keep video capture independent of audio processing.
+        c.args([
+            "-map",
+            "0:a",
+            "-af",
+            preview::METER,
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-f",
+            "f32le",
+        ])
+        .arg(file.with_extension("mic"))
+        .args([
+            "-map",
+            &format!("{system}:a"),
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-f",
+            "f32le",
+        ])
+        .arg(file.with_extension("pc"));
+    }
     if cam.is_some() {
         preview::camera_output(c, "0:v");
     }
@@ -404,7 +434,16 @@ fn record(
             _ => break,
         }
     }
-    finish(&work, count, &file).map_err(|e| {
+    let save = || {
+        if sources.gains.echo_cancel && sources.mic.is_some() && sources.computer {
+            for i in 0..count {
+                crate::echo::save(&work.join(format!("{i}.mp4")), sources.gains)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        finish(&work, count, &file)
+    };
+    save().map_err(|e| {
         format!(
             "Could not save the MP4. Clips kept in {}. {e}",
             work.display()
@@ -557,7 +596,10 @@ mod tests {
             Some(Placement::default()),
             true,
             true,
-            Gains::default(),
+            Gains {
+                echo_cancel: false,
+                ..Gains::default()
+            },
             Path::new("clip.mp4"),
         );
         let args: Vec<_> = c.get_args().collect();
@@ -577,6 +619,63 @@ mod tests {
                 .iter()
                 .any(|g| g.contains("amix=") && !g.contains("overlay="))
         );
+    }
+    #[test]
+    #[ignore = "requires FFmpeg with lavfi, x264 and AAC"]
+    fn echo_cleanup_keeps_moving_video() {
+        let file = std::env::temp_dir().join(format!("castcue-motion-{}.mp4", std::process::id()));
+        let mut c = command();
+        c.args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x90:r=30:d=2[out0];sine=d=2[out1]",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=640x360:r=30:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:d=2",
+        ]);
+        encode(
+            &mut c,
+            Area {
+                x: 0,
+                y: 0,
+                w: 640,
+                h: 360,
+            },
+            Some(Placement::default()),
+            true,
+            true,
+            Gains::default(),
+            &file,
+        );
+        assert!(c.output().unwrap().status.success());
+        let hashes = || {
+            let output = command()
+                .arg("-i")
+                .arg(&file)
+                .args(["-map", "0:v", "-f", "framemd5", "pipe:1"])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .map(|line| line.rsplit(',').next().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let before = hashes();
+        assert_eq!(before.len(), 60);
+        assert!(before.windows(2).all(|pair| pair[0] != pair[1]));
+        crate::echo::save(&file, Gains::default()).unwrap();
+        assert_eq!(before, hashes());
+        assert!(!file.with_extension("mic").exists() && !file.with_extension("pc").exists());
+        std::fs::remove_file(file).unwrap();
     }
     #[test]
     #[ignore = "requires FFmpeg with lavfi, x264 and AAC"]
@@ -716,7 +815,14 @@ mod tests {
         for (cam, mic) in [(false, false), (true, false), (false, true), (true, true)] {
             for computer in [false, true] {
                 let mut baseline = [0f32; 2];
-                for gains in [Gains::default(), Gains::VOICE_FIRST] {
+                for gains in [
+                    Gains::default(),
+                    Gains::VOICE_FIRST,
+                    Gains {
+                        echo_cancel: false,
+                        ..Gains::default()
+                    },
+                ] {
                     let file = std::env::temp_dir().join(format!(
                         "castcue-test-{}-{cam}-{mic}.mp4",
                         std::process::id()
@@ -760,6 +866,9 @@ mod tests {
                         String::from_utf8_lossy(&out.stderr)
                     );
                     assert_eq!(!out.stdout.is_empty(), cam);
+                    if mic && computer && gains.echo_cancel {
+                        crate::echo::save(&file, gains).unwrap();
+                    }
                     assert_eq!(
                         String::from_utf8_lossy(&out.stderr)
                             .contains("lavfi.astats.Overall.Peak_level=-"),
@@ -800,7 +909,7 @@ mod tests {
                                 im += sample * phase.sin();
                             }
                             let magnitude = re.hypot(im) / 3200.;
-                            if gains == Gains::default() {
+                            if gains.microphone == 0 {
                                 baseline[channel] = magnitude;
                             } else if enabled {
                                 let change = 20. * (magnitude / baseline[channel]).log10();

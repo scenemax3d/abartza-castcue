@@ -18,6 +18,10 @@ A small native Windows recorder built with Rust, eframe and FFmpeg.
 
 ## Sound check
 
+**Reduce speaker echo** is on by default and remembers your choice. With both the mic and **Computer sound** enabled, CastCue uses the original playback as a reference for acoustic echo cancellation (AEC3) on the microphone. You can talk over playback. The meters show levels before echo removal. If you use headphones or want the unprocessed mic, clear the checkbox.
+
+Cleanup runs locally when you stop, before gain and mixing. Allow some extra saving time and about 35 MB per minute of temporary audio space. CastCue copies the encoded video without re-encoding it. Each segment uses fresh echo cancellation after a pause. The temporary mono microphone and stereo playback files are removed after processing. If saving fails, check the recording's `.parts` folder for recoverable files.
+
 Before recording, select **Sound check** and speak over the computer audio you plan to record. The meters estimate the individual peaks after the gain adjustments, before mixing and limiting. Start with speech peaking around −12 to −6 dBFS and background audio around −24 to −15 dBFS. Use **Clear peaks** to measure again. If the input itself is distorted, reduce the physical microphone gain.
 
 **Voice first** sets the microphone to +6 dB and computer audio to −6 dB. **Reset** returns both to 0 dB. The sliders change future recordings only and leave Windows volume settings alone. **Done** returns to the recorder. Each source must be enabled on the main screen to see its meter.
