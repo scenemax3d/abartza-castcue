@@ -70,12 +70,22 @@ impl Drag {
 // The frame shares the main UI thread. Copy state before calling Win32 because
 // painting, changing capture and moving a window can dispatch nested messages.
 thread_local! {
+ static TIMER:Cell<(u64,bool)>=const{Cell::new((0,false))};
  static STATE:Cell<Option<(Area,bool)>>=const{Cell::new(None)};
  static DRAG:Cell<Option<Drag>>=const{Cell::new(None)};
 }
-fn tab(a: Area) -> RECT {
-    let center = PAD + a.w / 2;
-    let half = (a.w / 2 + EDGE).min(93);
+const BUTTON: i32 = 96;
+const BAR_WIDTH: i32 = 3 * BUTTON;
+fn tab(a: Area, locked: bool) -> RECT {
+    let (center, half) = if locked {
+        let half = BAR_WIDTH / 2;
+        (
+            (a.x + a.w / 2).clamp(half, (Area::screen().w - half).max(half)),
+            half,
+        )
+    } else {
+        (PAD + a.w / 2, (a.w / 2 + EDGE).min(93))
+    };
     let top = if a.y >= PAD {
         1
     } else if a.y + a.h + PAD <= Area::screen().h {
@@ -93,7 +103,7 @@ fn tab(a: Area) -> RECT {
 fn hit(a: Area, pt: POINT) -> Drag {
     let x = pt.x - a.x;
     let y = pt.y - a.y;
-    let t = tab(a);
+    let t = tab(a, false);
     let label = (t.left..t.right).contains(&(x + PAD)) && (t.top..t.bottom).contains(&(y + PAD));
     let side = |v, n| {
         if label {
@@ -115,11 +125,14 @@ fn hit(a: Area, pt: POINT) -> Drag {
 }
 fn position(hwnd: HWND, a: Area, locked: bool) {
     STATE.set(Some((a, locked)));
-    let t = tab(a);
+    let t = tab(a, locked);
+    // Use screen-relative x while recording so even a tiny capture can
+    // have a full-width control strip. Only the ring and strip accept clicks.
+    let left = if locked { a.x } else { PAD };
     unsafe {
         // A real hole lets mouse input reach other processes, even on the same desktop.
-        let ring = CreateRectRgn(PAD - EDGE, PAD - EDGE, PAD + a.w + EDGE, PAD + a.h + EDGE);
-        let hole = CreateRectRgn(PAD + 2, PAD + 2, PAD + a.w - 2, PAD + a.h - 2);
+        let ring = CreateRectRgn(left - EDGE, PAD - EDGE, left + a.w + EDGE, PAD + a.h + EDGE);
+        let hole = CreateRectRgn(left + 2, PAD + 2, left + a.w - 2, PAD + a.h - 2);
         CombineRgn(ring, ring, hole, RGN_DIFF);
         DeleteObject(hole);
         let badge = CreateRoundRectRgn(t.left, t.top, t.right + 1, t.bottom + 1, 12, 12);
@@ -131,27 +144,48 @@ fn position(hwnd: HWND, a: Area, locked: bool) {
         SetWindowPos(
             hwnd,
             HWND_TOPMOST,
-            a.x - PAD,
+            a.x - left,
             a.y - PAD,
-            a.w + 2 * PAD,
+            if locked {
+                Area::screen().w
+            } else {
+                a.w + 2 * PAD
+            },
             a.h + 2 * PAD,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         InvalidateRect(hwnd, null_mut(), 0);
     }
 }
+pub fn clock(seconds: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        (seconds / 60) % 60,
+        seconds % 60
+    )
+}
 fn paint(hwnd: HWND, a: Area, locked: bool) {
     unsafe {
         let mut ps = std::mem::zeroed();
         let dc = BeginPaint(hwnd, &mut ps);
-        let brush = CreateSolidBrush(if locked { 0x004d35cf } else { 0x00d2415e });
+        let (seconds, paused) = TIMER.get();
+        let color = if !locked {
+            0x00d2415e
+        } else if paused {
+            0x001681bd
+        } else {
+            0x004d35cf
+        };
+        let brush = CreateSolidBrush(color);
         FillRect(dc, &ps.rcPaint, brush);
         DeleteObject(brush);
         let white = GetStockObject(WHITE_BRUSH) as HBRUSH;
+        let x = if locked { a.x } else { PAD };
         let inner = RECT {
-            left: PAD + 1,
+            left: x + 1,
             top: PAD + 1,
-            right: PAD + a.w - 1,
+            right: x + a.w - 1,
             bottom: PAD + a.h - 1,
         };
         FrameRect(dc, &inner, white);
@@ -173,29 +207,43 @@ fn paint(hwnd: HWND, a: Area, locked: bool) {
                 }
             }
         }
-        let mut t = tab(a);
-        let text: Vec<u16> = if locked {
-            if a.w < 135 {
-                "■  Stop".to_string()
-            } else {
-                "■   Stop recording".to_string()
-            }
-        } else {
-            let prefix = if a.w < 135 { "" } else { "Move   " };
-            format!("{prefix}{} × {}", a.w, a.h)
-        }
-        .encode_utf16()
-        .collect();
+        let t = tab(a, locked);
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, 0xffffff);
-        SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
-        DrawTextW(
-            dc,
-            text.as_ptr(),
-            text.len() as i32,
-            &mut t,
-            DT_CENTER | DT_SINGLELINE | DT_VCENTER,
-        );
+        let font = CreateFontW(-16, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, w!("Segoe UI"));
+        let old = SelectObject(dc, font);
+        let draw = |mut rect: RECT, text: &str, color: u32| {
+            let brush = CreateSolidBrush(color);
+            FillRect(dc, &rect, brush);
+            DeleteObject(brush);
+            let chars: Vec<_> = text.encode_utf16().collect();
+            DrawTextW(
+                dc,
+                chars.as_ptr(),
+                chars.len() as i32,
+                &mut rect,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+            );
+        };
+        if locked {
+            let cell = |i| RECT {
+                left: t.left + i * BUTTON,
+                right: t.left + (i + 1) * BUTTON,
+                ..t
+            };
+            draw(cell(0), &clock(seconds), 0x00462226);
+            draw(
+                cell(1),
+                if paused { "▶  Resume" } else { "Ⅱ  Pause" },
+                if paused { 0x006c7840 } else { 0x00d2415e },
+            );
+            draw(cell(2), "■  Stop", 0x004d35cf);
+        } else {
+            let prefix = if a.w < 135 { "" } else { "Move   " };
+            draw(t, &format!("{prefix}{} × {}", a.w, a.h), color);
+        }
+        SelectObject(dc, old);
+        DeleteObject(font);
         EndPaint(hwnd, &ps);
     }
 }
@@ -208,15 +256,29 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     return 0;
                 }
                 WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
+                WM_LBUTTONDBLCLK if !locked => {
+                    let t = tab(a, false);
+                    if (t.left..t.right).contains(&(l as i16 as i32))
+                        && (t.top..t.bottom).contains(&((l >> 16) as i16 as i32))
+                    {
+                        DRAG.set(None);
+                        crate::controls::request(crate::controls::Action::Maximize);
+                    }
+                    return 0;
+                }
                 WM_SETCURSOR | WM_LBUTTONDOWN if locked => {
                     let mut point = POINT { x: 0, y: 0 };
                     if GetCursorPos(&mut point) != 0 {
-                        let t = tab(a);
-                        if (t.left..t.right).contains(&(point.x - a.x + PAD))
+                        let t = tab(a, true);
+                        if (t.left + BUTTON..t.right).contains(&point.x)
                             && (t.top..t.bottom).contains(&(point.y - a.y + PAD))
                         {
                             if msg == WM_LBUTTONDOWN {
-                                crate::controls::request(crate::controls::Action::Stop);
+                                crate::controls::request(if point.x < t.left + 2 * BUTTON {
+                                    crate::controls::Action::Pause
+                                } else {
+                                    crate::controls::Action::Stop
+                                });
                             } else {
                                 SetCursor(LoadCursorW(null_mut(), IDC_HAND));
                             }
@@ -275,6 +337,7 @@ impl Border {
         unsafe {
             let instance = GetModuleHandleW(null_mut());
             let class = WNDCLASSW {
+                style: CS_DBLCLKS,
                 lpfnWndProc: Some(procedure),
                 hInstance: instance,
                 lpszClassName: CLASS,
@@ -299,9 +362,26 @@ impl Border {
                 return None;
             }
             let excluded = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0;
+            TIMER.set((0, false));
             position(hwnd, area, locked);
             Some(Self { hwnd, excluded })
         }
+    }
+    pub fn timer(&self, seconds: u64, paused: bool) {
+        if TIMER.replace((seconds, paused)) != (seconds, paused) {
+            let state = if paused { "Paused" } else { "Recording" };
+            let caption: Vec<u16> = format!("CastCue {state} {}\0", clock(seconds))
+                .encode_utf16()
+                .collect();
+            unsafe {
+                SetWindowTextW(self.hwnd, caption.as_ptr());
+                InvalidateRect(self.hwnd, null_mut(), 0);
+            }
+        }
+    }
+    pub fn set_area(&self, area: Area) {
+        DRAG.set(None);
+        position(self.hwnd, area, false);
     }
     pub fn sync(&self, locked: bool) -> Area {
         let (mut area, old) = STATE.get().unwrap();
@@ -346,6 +426,12 @@ mod tests {
         h: 460,
     };
 
+    #[test]
+    fn elapsed_clock_rolls_over() {
+        assert_eq!(clock(0), "00:00:00");
+        assert_eq!(clock(59), "00:00:59");
+        assert_eq!(clock(3661), "01:01:01");
+    }
     #[test]
     fn move_tab_can_reach_every_edge() {
         let d = Drag {

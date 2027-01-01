@@ -60,7 +60,7 @@ impl Feed {
     pub fn read(
         &self,
         child: &mut Child,
-        progress: Option<mpsc::Sender<()>>,
+        progress: Option<mpsc::Sender<u64>>,
     ) -> thread::JoinHandle<String> {
         if let Some(mut pipe) = child.stdout.take() {
             let frame = self.frame.clone();
@@ -78,16 +78,19 @@ impl Feed {
         let feed = self.clone();
         thread::spawn(move || {
             let mut errors = String::new();
-            let mut first = progress;
+
             for line in BufReader::new(pipe).lines().map_while(Result::ok) {
                 if let Some(value) = line.strip_prefix("lavfi.astats.Overall.Peak_level=") {
                     if let Ok(db) = value.parse::<f32>() {
                         let level = feed.level().unwrap_or(-60.).max(db);
                         *feed.peak.lock().unwrap() = Some((Instant::now(), level));
                     }
-                } else if line.starts_with("progress=") {
-                    if let Some(tx) = first.take() {
-                        let _ = tx.send(());
+                } else if let Some(value) = line.strip_prefix("frame=") {
+                    if let Some(tx) = &progress
+                        && let Ok(frames) = value.trim().parse::<u64>()
+                        && frames > 0
+                    {
+                        let _ = tx.send(frames);
                     }
                 } else if !line.starts_with("frame:") && !line.contains('=') && errors.len() < 8192
                 {

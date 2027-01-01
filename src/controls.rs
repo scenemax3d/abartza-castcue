@@ -18,6 +18,8 @@ use windows_sys::{
 #[derive(Clone, Copy)]
 pub enum Action {
     Toggle,
+    Pause,
+    Maximize,
     Stop,
 }
 thread_local! {
@@ -47,7 +49,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     unsafe {
         match msg {
             WM_HOTKEY => {
-                request(if w == 1 { Action::Toggle } else { Action::Stop });
+                request(match w {
+                    1 => Action::Toggle,
+                    3 => Action::Pause,
+                    4 => Action::Maximize,
+                    _ => Action::Stop,
+                });
                 0
             }
             WM_TIMER => {
@@ -123,6 +130,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
 pub struct Controls {
     hwnd: HWND,
     pub hot: bool,
+    shortcuts: [Option<bool>; 2],
     start: Option<Instant>,
 }
 impl Controls {
@@ -162,9 +170,46 @@ impl Controls {
             Self {
                 hwnd,
                 hot,
+                shortcuts: [None; 2],
                 start: None,
             }
         }
+    }
+    // Reserve the extra shortcuts only while the action is available.
+    pub fn shortcuts(&mut self, recording: bool, editing: bool) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        for (i, (enabled, key)) in [(recording, VK_P), (editing, VK_M)].into_iter().enumerate() {
+            let id = 3 + i as i32;
+            match (enabled, self.shortcuts[i]) {
+                (true, None) => {
+                    self.shortcuts[i] = Some(unsafe {
+                        RegisterHotKey(
+                            self.hwnd,
+                            id,
+                            MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+                            key as u32,
+                        ) != 0
+                    })
+                }
+                (false, Some(registered)) => {
+                    if registered {
+                        unsafe {
+                            UnregisterHotKey(self.hwnd, id);
+                        }
+                    }
+                    self.shortcuts[i] = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    pub fn pause_hot(&self) -> bool {
+        self.shortcuts[0] == Some(true)
+    }
+    pub fn maximize_hot(&self) -> bool {
+        self.shortcuts[1] == Some(true)
     }
     pub fn active(&self) -> bool {
         self.start.is_some()
@@ -230,6 +275,8 @@ impl Drop for Controls {
             unsafe {
                 UnregisterHotKey(self.hwnd, 1);
                 UnregisterHotKey(self.hwnd, 2);
+                UnregisterHotKey(self.hwnd, 3);
+                UnregisterHotKey(self.hwnd, 4);
                 DestroyWindow(self.hwnd);
             }
         }

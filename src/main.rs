@@ -5,12 +5,7 @@ mod controls;
 mod preview;
 use capture::{Area as Region, Devices, Event, Session, folder};
 use eframe::egui::*;
-use std::{
-    path::PathBuf,
-    sync::mpsc,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{path::PathBuf, sync::mpsc, thread, time::Duration};
 const INK: Color32 = Color32::from_rgb(38, 34, 70);
 const MUTED: Color32 = Color32::from_rgb(103, 99, 130);
 const VIOLET: Color32 = Color32::from_rgb(94, 65, 210);
@@ -186,7 +181,9 @@ struct App {
     image: Option<TextureHandle>,
     anchor: Option<Pos2>,
     session: Option<Session>,
-    started: Option<Instant>,
+    elapsed: Option<u64>,
+    paused: bool,
+    restore_area: Option<Region>,
     saving: bool,
     closing: bool,
     controls: controls::Controls,
@@ -224,9 +221,43 @@ impl App {
             }
         }
     }
+    fn pause(&self) {
+        if let Some(session) = &self.session
+            && !self.saving
+        {
+            session.toggle_pause();
+        }
+    }
+    fn maximize(&mut self) {
+        if self.session.is_some() || self.controls.active() {
+            return;
+        }
+        if let Some(frame) = &self.border {
+            let current = frame.sync(false);
+            let screen = Region::screen();
+            let next = if current == screen {
+                self.restore_area.take().unwrap_or(Region {
+                    x: screen.w / 8,
+                    y: screen.h / 8,
+                    w: (screen.w * 3 / 4) & !1,
+                    h: (screen.h * 3 / 4) & !1,
+                })
+            } else {
+                self.restore_area = Some(current);
+                screen
+            };
+            frame.set_area(next);
+            self.area = Some(next);
+        }
+    }
     fn handle_controls(&mut self, ctx: &Context) {
         if let Some(action) = controls::take() {
-            self.toggle(ctx, matches!(action, controls::Action::Stop));
+            match action {
+                controls::Action::Pause => self.pause(),
+                controls::Action::Maximize => self.maximize(),
+                controls::Action::Toggle => self.toggle(ctx, false),
+                controls::Action::Stop => self.toggle(ctx, true),
+            }
         }
         if self.controls.active() && ctx.input(|i| i.viewport().close_requested()) {
             self.controls.cancel();
@@ -311,6 +342,12 @@ impl App {
     }
     fn draw_preview(&mut self, ui: &mut Ui, area: Region, busy: bool, live: bool) {
         let p = ui.painter().clone();
+        if self.paused {
+            let frame = r(40., 105., 400., 225.);
+            p.rect_filled(frame, 12, INK);
+            center(&p, frame, "Recording paused", 21., WHITE);
+            return;
+        }
         if self.area.is_none() {
             landscape(&p, area, self.cam.is_some());
         }
@@ -434,6 +471,7 @@ impl App {
             center(&p, rect, &area.size(), 20., WHITE);
             if up && !esc {
                 if area.w >= 64 && area.h >= 64 {
+                    self.restore_area = None;
                     self.area = Some(area);
                     finish = true;
                 }
@@ -490,11 +528,18 @@ impl App {
             }
             while let Ok(event) = session.events.try_recv() {
                 match event {
-                    Event::Started => self.started = Some(Instant::now()),
+                    Event::Elapsed(seconds) => self.elapsed = Some(seconds),
+                    Event::Paused(paused) => {
+                        self.paused = paused;
+                        if paused {
+                            self.texture = None;
+                        }
+                    }
                     Event::Done(result) => {
                         self.session = None;
                         self.border = None;
-                        self.started = None;
+                        self.elapsed = None;
+                        self.paused = false;
                         self.saving = false;
                         match result {
                             Ok(path) => self.last = Some(path),
@@ -533,7 +578,17 @@ impl eframe::App for App {
         } else if !busy {
             self.border = None;
         }
-        let live = self.excluded && self.border.as_ref().is_some_and(|f| f.excluded);
+        self.controls.shortcuts(
+            self.session.is_some() && !self.saving,
+            !busy && self.border.is_some(),
+        );
+        if self.session.is_some()
+            && let Some(border) = &self.border
+        {
+            border.timer(self.elapsed.unwrap_or(0), self.paused);
+        }
+        let live =
+            !self.paused && self.excluded && self.border.as_ref().is_some_and(|f| f.excluded);
         let visible = !ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         self.desktop
             .sync(ctx, self.area.filter(|_| live && visible));
@@ -602,6 +657,7 @@ impl eframe::App for App {
                         if active { VIOLET } else { BG },
                         if active { WHITE } else { INK },
                     ) {
+                        self.restore_area=None;
                         self.area = None;
                         self.border = None;
                         self.desktop.sync(ctx, None);
@@ -669,7 +725,15 @@ impl eframe::App for App {
                 } else {
                     "Start recording"
                 };
-                let rect = r(255., 426., 290., 58.);
+                let rect = if self.session.is_some() {
+                    let label = if self.paused { "Resume" } else { "Pause" };
+                    if !self.saving && button(ui, r(135., 426., 202., 58.), label, VIOLET, WHITE) {
+                        self.pause();
+                    }
+                    r(355., 426., 290., 58.)
+                } else {
+                    r(255., 426., 290., 58.)
+                };
                 let clicked = button(
                     ui,
                     rect,
@@ -682,7 +746,7 @@ impl eframe::App for App {
                     WHITE,
                 );
                 if busy {
-                    p.rect_filled(r(286., 448., 14., 14.), 3, WHITE);
+                    p.rect_filled(r(rect.left()+31., 448., 14., 14.), 3, WHITE);
                 } else {
                     p.circle_filled(pos2(293., 455.), 8., WHITE);
                 }
@@ -713,20 +777,15 @@ impl eframe::App for App {
                         let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
                     }
                 } else {
-                    let msg = match self.started {
-                        Some(t) => format!(
-                            "Recording   {:02}:{:02}    •    {}",
-                            t.elapsed().as_secs() / 60,
-                            t.elapsed().as_secs() % 60,
-                            if self.controls.hot {
-                                "Ctrl + Shift + S to stop"
-                            } else {
-                                "Use the stop button"
-                            }
-                        ),
+                    let msg = match self.elapsed {
+                        Some(seconds)=>format!("{}   {}    •    {}",
+                            if self.saving{"Saving"}else if self.paused{"Paused"}else{"Recording"},
+                            border::clock(seconds),
+                            if self.controls.pause_hot(){"Ctrl + Shift + P to pause or resume"}else{"Use the buttons on the frame"}),
                         None if counting => "Click the countdown to cancel.".into(),
                         None if busy => "Starting capture...".into(),
-                        None if self.area.is_some() => "Drag the size label to move the frame. Pull an edge or corner to resize.".into(),
+                        None if self.area.is_some() && self.controls.maximize_hot() => "Double-click the size label or press Ctrl + Shift + M to maximize or restore.".into(),
+                        None if self.area.is_some() => "Drag the size label to move. Double-click it to maximize or restore.".into(),
                         None if self.cam.is_some() => {
                             "Drag your camera to move it. Pull any corner to resize.".into()
                         }

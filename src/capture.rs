@@ -185,6 +185,8 @@ fn encode(c: &mut Command, a: Area, cam: Option<Placement>, mic: bool, file: &Pa
         "30",
         "-g",
         "60",
+        "-stats_period",
+        "0.2",
         "-progress",
         "pipe:2",
     ])
@@ -194,17 +196,25 @@ fn encode(c: &mut Command, a: Area, cam: Option<Placement>, mic: bool, file: &Pa
     }
 }
 pub enum Event {
-    Started,
+    Elapsed(u64),
+    Paused(bool),
     Done(Result<PathBuf, String>),
+}
+enum Signal {
+    Stop,
+    TogglePause,
 }
 pub struct Session {
     pub feed: Feed,
     pub events: mpsc::Receiver<Event>,
-    stop: mpsc::Sender<()>,
+    signal: mpsc::Sender<Signal>,
 }
 impl Session {
     pub fn stop(&self) {
-        let _ = self.stop.send(());
+        let _ = self.signal.send(Signal::Stop);
+    }
+    pub fn toggle_pause(&self) {
+        let _ = self.signal.send(Signal::TogglePause);
     }
     pub fn start(
         ctx: egui::Context,
@@ -214,7 +224,7 @@ impl Session {
         placement: Placement,
     ) -> Self {
         let (tx, events) = mpsc::channel();
-        let (stop, rx) = mpsc::channel();
+        let (signal, rx) = mpsc::channel();
         let feed = Feed::default();
         let output = feed.clone();
         thread::spawn(move || {
@@ -230,7 +240,11 @@ impl Session {
             let _ = tx.send(Event::Done(result));
             ctx.request_repaint();
         });
-        Self { events, stop, feed }
+        Self {
+            events,
+            signal,
+            feed,
+        }
     }
 }
 fn record_command(
@@ -273,7 +287,7 @@ fn record(
     a: Area,
     cam: Option<(String, Placement)>,
     mic: Option<String>,
-    stop: mpsc::Receiver<()>,
+    signals: mpsc::Receiver<Signal>,
     tx: &mpsc::Sender<Event>,
     ctx: &egui::Context,
     feed: Feed,
@@ -284,7 +298,101 @@ fn record(
             .format("CastCue %Y-%m-%d %H-%M-%S-%3f.mp4")
             .to_string(),
     );
-    let mut c = record_command(a, cam.as_ref(), mic.as_deref(), &file);
+    let work = file.with_extension("parts");
+    std::fs::create_dir(&work).map_err(|e| e.to_string())?;
+    let notify = |event| {
+        let _ = tx.send(event);
+        ctx.request_repaint();
+    };
+    let mut count = 0;
+    let mut frames = 0;
+    loop {
+        let part = work.join(format!("{count}.mp4"));
+        let c = record_command(a, cam.as_ref(), mic.as_deref(), &part);
+        let result = segment(c, &signals, &feed, |n| {
+            notify(Event::Elapsed((frames + n) / 30))
+        });
+        let (signal, n) = match result {
+            Ok(value) => value,
+            Err(e) if count > 0 => {
+                return Err(format!("{e} Earlier clips are in {}", work.display()));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir(&work);
+                return Err(e);
+            }
+        };
+        count += 1;
+        frames += n;
+        if matches!(signal, Signal::Stop) {
+            break;
+        }
+        notify(Event::Paused(true));
+        match signals.recv() {
+            Ok(Signal::TogglePause) => notify(Event::Paused(false)),
+            _ => break,
+        }
+    }
+    finish(&work, count, &file).map_err(|e| {
+        format!(
+            "Could not save the MP4. Clips kept in {}. {e}",
+            work.display()
+        )
+    })?;
+    Ok(file)
+}
+
+// Keep finished clips until the output is complete. Only generated numeric names
+// go into the concat manifest, even if the Videos path has special characters.
+fn finish(work: &Path, count: usize, file: &Path) -> Result<(), String> {
+    let manifest = work.join("clips.txt");
+    let output = if count == 1 {
+        work.join("0.mp4")
+    } else {
+        let list = (0..count)
+            .map(|i| format!("file '{i}.mp4'\n"))
+            .collect::<String>();
+        std::fs::write(&manifest, list).map_err(|e| e.to_string())?;
+        let dest = work.join("joined.mp4");
+        let result = command()
+            .args(["-nostdin", "-f", "concat", "-safe", "1", "-i"])
+            .arg(&manifest)
+            .args([
+                "-map",
+                "0:v",
+                "-map",
+                "0:a?",
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&dest)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !result.status.success() {
+            return Err(String::from_utf8_lossy(&result.stderr).into_owned());
+        }
+        dest
+    };
+    if file.exists() {
+        return Err("File already exists".into());
+    }
+    std::fs::rename(output, file).map_err(|e| e.to_string())?;
+    for i in 0..count {
+        let _ = std::fs::remove_file(work.join(format!("{i}.mp4")));
+    }
+    let _ = std::fs::remove_file(manifest);
+    let _ = std::fs::remove_dir(work);
+    Ok(())
+}
+
+fn segment(
+    mut c: Command,
+    signals: &mpsc::Receiver<Signal>,
+    feed: &Feed,
+    report: impl Fn(u64),
+) -> Result<(Signal, u64), String> {
     let mut child = c
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -295,19 +403,26 @@ fn record(
     let errors = feed.read(&mut child, Some(first));
     let start = Instant::now();
     let mut stopping = None;
-    let mut started = false;
+    let mut frames = 0;
+    let mut signal = None;
     loop {
-        if progress.try_recv().is_ok() {
-            started = true;
-            let _ = tx.send(Event::Started);
-            ctx.request_repaint();
+        for n in progress.try_iter() {
+            frames = n;
+            report(n);
         }
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            if status.success() && file.metadata().is_ok_and(|m| m.len() > 1500) {
-                return Ok(file);
-            }
             let msg = errors.join().unwrap_or_default();
-            if cam.is_some() && preview::camera_busy(&msg) {
+            for n in progress.try_iter() {
+                frames = n;
+                report(n);
+            }
+            if status.success()
+                && frames > 0
+                && let Some(reason) = signal
+            {
+                return Ok((reason, frames));
+            }
+            if preview::camera_busy(&msg) {
                 return Err(
                     "Recording failed. Close any app using the camera, then try again.".into(),
                 );
@@ -317,25 +432,109 @@ fn record(
                 msg.lines().next().unwrap_or("")
             ));
         }
-        if stopping.is_none() && !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+        if signal.is_none() {
+            signal = match signals.try_recv() {
+                Ok(s) => Some(s),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Signal::Stop),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+        }
+        if stopping.is_none() && signal.is_some() && frames > 0 {
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(b"q\n");
             }
             stopping = Some(Instant::now());
         }
-        if (!started && start.elapsed().as_secs() > 20)
+        if (frames == 0 && start.elapsed().as_secs() > 20)
             || stopping.is_some_and(|t| t.elapsed().as_secs() > 10)
         {
             let _ = child.kill();
             let _ = child.wait();
             return Err("FFmpeg stopped responding. Check your devices and try again.".into());
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(20));
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires FFmpeg with lavfi, x264 and AAC"]
+    fn joins_audio_and_video_in_order() {
+        let root = std::env::temp_dir().join(format!(
+            "castcue-join-{}-{}",
+            std::process::id(),
+            chrono::Local::now().timestamp_millis()
+        ));
+        let work = root.join("clip.parts");
+        std::fs::create_dir_all(&work).unwrap();
+        let destination = root.join("joined.mp4");
+        let a = Area {
+            x: 0,
+            y: 0,
+            w: 160,
+            h: 90,
+        };
+        for (i, color) in ["red", "blue"].iter().enumerate() {
+            let mut cmd = command();
+            cmd.args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=64x64:r=30:d=1[out0];sine=d=1[out1]",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color={color}:s=160x90:r=30:d=1"),
+            ]);
+            encode(
+                &mut cmd,
+                a,
+                Some(Placement::default()),
+                true,
+                &work.join(format!("{i}.mp4")),
+            );
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        finish(&work, 2, &destination).unwrap();
+        assert!(!work.exists());
+        let decode = |args: &[&str]| {
+            let out = command()
+                .arg("-i")
+                .arg(&destination)
+                .args(args)
+                .arg("pipe:1")
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            out.stdout
+        };
+        let frames = decode(&[
+            "-map",
+            "0:v",
+            "-vf",
+            "crop=2:2:0:0",
+            "-fps_mode",
+            "passthrough",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+        ]);
+        assert_eq!(frames.len(), 60 * 12);
+        for (i, frame) in frames.chunks_exact(12).enumerate() {
+            assert!(frame[if i < 30 { 0 } else { 2 }] > 180);
+        }
+        let audio = decode(&["-map", "0:a", "-ac", "1", "-ar", "8000", "-f", "s16le"]);
+        assert!((31000..34000).contains(&audio.len()));
+        std::fs::remove_file(destination).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
     #[test]
     fn opens_devices_before_the_desktop_clock_starts() {
         let area = Area {
