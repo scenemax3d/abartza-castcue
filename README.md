@@ -16,7 +16,13 @@ A small native Windows recorder built with Rust, eframe and FFmpeg.
 
 ![Camera placement with a synthetic test pattern and microphone tone](preview.png)
 
-CastCue saves the selected camera, microphone, computer sound checkbox, capture rectangle, pre-maximize rectangle, and camera overlay size and position in `%LOCALAPPDATA%\CastCue\settings.json`. It restores them on launch. If a device is disconnected, its selection stays saved. Reconnect it and click **Refresh**, or select **Off**. The rectangle is kept within the primary display if its resolution changes.
+## Sound check
+
+Before recording, select **Sound check** and speak over the computer audio you plan to record. The meters estimate the individual peaks after the gain adjustments, before mixing and limiting. Start with speech peaking around −12 to −6 dBFS and background audio around −24 to −15 dBFS. Use **Clear peaks** to measure again. If the input itself is distorted, reduce the physical microphone gain.
+
+**Voice first** sets the microphone to +6 dB and computer audio to −6 dB. **Reset** returns both to 0 dB. The sliders change future recordings only and leave Windows volume settings alone. **Done** returns to the recorder. Each source must be enabled on the main screen to see its meter.
+
+CastCue saves both gain values, the selected camera, microphone, computer sound checkbox, capture rectangle, pre-maximize rectangle, and camera overlay size and position in `%LOCALAPPDATA%\CastCue\settings.json`. It restores them on launch. If a device is disconnected, its selection stays saved. Reconnect it and click **Refresh**, or select **Off**. The rectangle is kept within the primary display if its resolution changes.
 
 **Computer sound** uses the Windows default playback device when each recording or resumed segment starts. Audio routed to other outputs is outside the mix. Pause and resume after switching outputs. With both sound sources on, microphone and playback audio are mixed into a single stereo track. To record silently, turn the microphone off and clear **Computer sound**.
 

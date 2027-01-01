@@ -9,6 +9,7 @@ use std::{
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub gains: crate::mixer::Gains,
     pub camera: Option<String>,
     pub microphone: Option<String>,
     pub area: Option<Area>,
@@ -19,6 +20,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            gains: Default::default(),
             camera: None,
             microphone: None,
             area: None,
@@ -40,6 +42,7 @@ impl Settings {
             a.y = a.y.clamp(0, screen.h - a.h);
             Some(a)
         };
+        self.gains.clamp();
         self.area = self.area.and_then(fit);
         self.restore_area = self.restore_area.and_then(fit);
         self.overlay.x = self.overlay.x.clamp(0., 1.);
@@ -126,6 +129,7 @@ mod tests {
         let mut store = Store::open(path.clone(), screen);
         assert!(store.current.computer_sound);
         let settings = Settings {
+            gains: crate::mixer::Gains::VOICE_FIRST,
             camera: Some("Camera".into()),
             microphone: Some("Mic".into()),
             computer_sound: false,

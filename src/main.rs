@@ -2,6 +2,7 @@
 mod border;
 mod capture;
 mod controls;
+mod mixer;
 mod preview;
 mod settings;
 mod sound;
@@ -166,6 +167,8 @@ fn device(ui: &mut Ui, y: f32, name: &str, items: &[String], choice: &mut Option
 }
 #[derive(Default)]
 struct App {
+    check: Option<mixer::Check>,
+    gains: mixer::Gains,
     prefs: settings::Store,
     computer_sound: bool,
     excluded: bool,
@@ -211,6 +214,7 @@ impl App {
                 self.area = Some(frame.sync(false));
             }
             let area = self.area.unwrap_or_else(Region::screen);
+            self.check = None;
             self.error.clear();
             self.last = None;
             self.border = None;
@@ -277,6 +281,7 @@ impl App {
                 self.mic.clone(),
                 self.editor.placement,
                 self.computer_sound,
+                self.gains,
             ));
             if self.border.is_none() && !self.controls.hot {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -388,6 +393,9 @@ impl App {
         } else {
             self.microphone.feed.level()
         };
+        let level = level
+            .filter(|db| *db > -60.)
+            .map(|db| db + self.gains.microphone as f32);
         if self.microphone.failed {
             label(p, 634., 125., "Mic unavailable", 14., Color32::DARK_RED);
             return;
@@ -622,6 +630,13 @@ impl eframe::App for App {
             .frame(Frame::NONE.fill(BG))
             .show(ctx, |ui| {
                 let p = ui.painter().clone();
+                if let Some(check)=&mut self.check{
+                    let mic=if self.mic.is_none(){Err("Choose a microphone on the main screen to check its level.")}
+                        else if self.microphone.failed{Err("Microphone unavailable. Check the connection and refresh devices.")}
+                        else{Ok(self.microphone.feed.level().filter(|db|*db> -60.).unwrap_or(f32::NEG_INFINITY))};
+                    if check.draw(ui,&mut self.gains,mic){self.check=None;}
+                    return;
+                }
                 p.rect_filled(r(24., 19., 38., 38.), 13, VIOLET);
                 p.circle_stroke(pos2(43., 38.), 10., Stroke::new(3.0_f32, WHITE));
                 p.circle_filled(pos2(43., 38.), 5., WHITE);
@@ -631,10 +646,13 @@ impl eframe::App for App {
                         &p,
                         205.,
                         38.,
-                        if self.controls.hot {format!("{} × {}    •    Ctrl + Shift + S", area.w, area.h)} else {"Ctrl + Shift + S unavailable • Use buttons".into()},
+                        if !self.controls.hot {"Shortcut unavailable".into()} else if busy {format!("{} × {}    •    Ctrl + Shift + S", area.w, area.h)} else {format!("{} × {}",area.w,area.h)},
                         15.,
                         MUTED,
                     );
+                }
+                if !busy && self.shot.is_none() && button(ui,r(453.,18.,152.,40.),"Sound check",LILAC,VIOLET){
+                    self.check=Some(mixer::Check::new(self.computer_sound));
                 }
                 if button(ui, r(617., 18., 159., 40.), "My recordings", LILAC, VIOLET)
                     && (std::fs::create_dir_all(folder()).is_err()
@@ -807,6 +825,7 @@ impl eframe::App for App {
                 }
             });
         let current = settings::Settings {
+            gains: self.gains,
             camera: self.cam.clone(),
             microphone: self.mic.clone(),
             area: self.area,
@@ -868,6 +887,7 @@ fn main() -> eframe::Result {
             });
             let prefs = settings::Store::load();
             let mut app = App {
+                gains: prefs.current.gains,
                 cam: prefs.current.camera.clone(),
                 mic: prefs.current.microphone.clone(),
                 area: prefs.current.area,
