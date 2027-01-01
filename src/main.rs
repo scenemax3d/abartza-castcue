@@ -3,6 +3,8 @@ mod border;
 mod capture;
 mod controls;
 mod preview;
+mod settings;
+mod sound;
 use capture::{Area as Region, Devices, Event, Session, folder};
 use eframe::egui::*;
 use std::{path::PathBuf, sync::mpsc, thread, time::Duration};
@@ -164,6 +166,8 @@ fn device(ui: &mut Ui, y: f32, name: &str, items: &[String], choice: &mut Option
 }
 #[derive(Default)]
 struct App {
+    prefs: settings::Store,
+    computer_sound: bool,
     excluded: bool,
     border: Option<border::Border>,
     desktop: preview::Screen,
@@ -272,6 +276,7 @@ impl App {
                 self.cam.clone(),
                 self.mic.clone(),
                 self.editor.placement,
+                self.computer_sound,
             ));
             if self.border.is_none() && !self.controls.hot {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -500,8 +505,7 @@ impl App {
             self.scan = None;
             match result {
                 Ok(d) => {
-                    self.cam = self.cam.take().filter(|v| d.cams.contains(v));
-                    self.mic = self.mic.take().filter(|m| d.mics.contains(m));
+                    // Keep named selections if unplugged so Refresh can reconnect them.
                     self.devices = d;
                 }
                 Err(e) => self.error = e,
@@ -699,13 +703,20 @@ impl eframe::App for App {
                     } else {
                         label(&p, 483., 323., "Add your face to the video", 14., MUTED);
                     }
+                    ui.scope_builder(UiBuilder::new().max_rect(r(483.,349.,170.,38.)), |ui|{
+                        ui.spacing_mut().interact_size.y=38.;
+                        ui.spacing_mut().icon_width=20.;
+                        ui.spacing_mut().icon_spacing=8.;
+                        ui.checkbox(&mut self.computer_sound,RichText::new("Computer sound").size(15.).color(INK))
+                            .on_hover_text("Record audio playing through the default Windows output, even with the microphone off.");
+                    });
                     if button(
                         ui,
-                        r(482., 349., 282., 38.),
+                        r(658., 349., 106., 38.),
                         if self.scan.is_some() {
-                            "Finding devices..."
+                            "Scanning..."
                         } else {
-                            "Refresh devices"
+                            "Refresh"
                         },
                         BG,
                         VIOLET,
@@ -795,6 +806,17 @@ impl eframe::App for App {
                     center(&p, status, &msg, 15., MUTED);
                 }
             });
+        let current = settings::Settings {
+            camera: self.cam.clone(),
+            microphone: self.mic.clone(),
+            area: self.area,
+            restore_area: self.restore_area,
+            overlay: self.editor.placement,
+            computer_sound: self.computer_sound,
+        };
+        if let Err(e) = self.prefs.update(current) {
+            self.error = format!("Could not save settings. {e}");
+        }
     }
 }
 fn icon() -> IconData {
@@ -844,11 +866,19 @@ fn main() -> eframe::Result {
                 s.visuals.widgets.inactive.corner_radius = 10.into();
                 s.visuals.selection.bg_fill = LILAC;
             });
+            let prefs = settings::Store::load();
             let mut app = App {
+                cam: prefs.current.camera.clone(),
+                mic: prefs.current.microphone.clone(),
+                area: prefs.current.area,
+                restore_area: prefs.current.restore_area,
+                computer_sound: prefs.current.computer_sound,
+                prefs,
                 excluded: border::exclude(cc),
                 controls: controls::Controls::new(ctx),
                 ..Default::default()
             };
+            app.editor.placement = app.prefs.current.overlay;
             app.refresh(ctx);
             Ok(Box::new(app))
         }),

@@ -198,7 +198,7 @@ impl Drop for Preview {
 
 // Position is relative to the free space around the overlay, so corners
 // stay anchored when a different screen region is selected.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Placement {
     pub x: f32,
     pub y: f32,

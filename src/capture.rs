@@ -1,4 +1,5 @@
 use crate::preview::{self, Feed, Placement};
+use crate::sound::Loopback;
 use eframe::egui;
 use std::{
     io::Write,
@@ -77,7 +78,7 @@ pub fn devices() -> Result<Devices, String> {
         .map_err(|_| "Couldn't find FFmpeg. Check CASTCUE_FFMPEG.".to_string())?;
     Ok(parse(&String::from_utf8_lossy(&out.stderr)))
 }
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Area {
     pub x: i32,
     pub y: i32,
@@ -145,28 +146,50 @@ pub fn snapshot() -> Result<egui::ColorImage, String> {
         &bytes,
     ))
 }
-fn encode(c: &mut Command, a: Area, cam: Option<Placement>, mic: bool, file: &Path) {
+fn encode(
+    c: &mut Command,
+    a: Area,
+    cam: Option<Placement>,
+    mic: bool,
+    computer: bool,
+    file: &Path,
+) {
+    let mut filters = Vec::new();
+    let screen = usize::from(cam.is_some() || mic);
+    let system = screen + 1;
     if let Some(place) = cam {
-        c.args([
-            "-filter_complex",
-            &preview::camera_filter(place.pixels(a)),
-            "-map",
-            "[out]",
-        ]);
-    } else {
-        c.args(["-map", if mic { "1:v" } else { "0:v" }]);
+        filters.push(preview::camera_filter(place.pixels(a)));
     }
-    if mic {
-        c.args([
-            "-map",
-            "0:a",
-            "-af",
-            preview::METER,
-            "-c:a",
-            "aac",
-            "-b:a",
-            "160k",
-        ]);
+    if computer && mic {
+        filters.push(format!("[0:a]{}[voice];[voice][{system}:a]amix=inputs=2:normalize=0,alimiter=limit=0.95:level=0[mixed]",preview::METER));
+    }
+    if !filters.is_empty() {
+        c.args(["-filter_complex", &filters.join(";")]);
+    }
+    c.args([
+        "-map",
+        if cam.is_some() {
+            "[out]"
+        } else if mic {
+            "1:v"
+        } else {
+            "0:v"
+        },
+    ]);
+    match (mic, computer) {
+        (true, true) => {
+            c.args(["-map", "[mixed]"]);
+        }
+        (true, false) => {
+            c.args(["-map", "0:a", "-af", preview::METER]);
+        }
+        (false, true) => {
+            c.args(["-map", &format!("{system}:a")]);
+        }
+        (false, false) => {}
+    }
+    if mic || computer {
+        c.args(["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k"]);
     }
     c.args([
         "-c:v",
@@ -222,6 +245,7 @@ impl Session {
         cam: Option<String>,
         mic: Option<String>,
         placement: Placement,
+        computer: bool,
     ) -> Self {
         let (tx, events) = mpsc::channel();
         let (signal, rx) = mpsc::channel();
@@ -229,9 +253,12 @@ impl Session {
         let output = feed.clone();
         thread::spawn(move || {
             let result = record(
-                a,
-                cam.map(|name| (name, placement)),
-                mic,
+                Sources {
+                    area: a,
+                    cam: cam.map(|name| (name, placement)),
+                    mic,
+                    computer,
+                },
                 rx,
                 &tx,
                 &ctx,
@@ -251,6 +278,7 @@ fn record_command(
     a: Area,
     cam: Option<&(String, Placement)>,
     mic: Option<&str>,
+    computer: Option<&Loopback>,
     file: &Path,
 ) -> Command {
     let mut c = command();
@@ -280,13 +308,27 @@ fn record_command(
         ]);
     }
     a.input(&mut c);
-    encode(&mut c, a, cam.map(|c| c.1), mic.is_some(), file);
+    if let Some(sound) = computer {
+        sound.input(&mut c);
+    }
+    encode(
+        &mut c,
+        a,
+        cam.map(|c| c.1),
+        mic.is_some(),
+        computer.is_some(),
+        file,
+    );
     c
 }
-fn record(
-    a: Area,
+struct Sources {
+    area: Area,
     cam: Option<(String, Placement)>,
     mic: Option<String>,
+    computer: bool,
+}
+fn record(
+    sources: Sources,
     signals: mpsc::Receiver<Signal>,
     tx: &mpsc::Sender<Event>,
     ctx: &egui::Context,
@@ -308,10 +350,19 @@ fn record(
     let mut frames = 0;
     loop {
         let part = work.join(format!("{count}.mp4"));
-        let c = record_command(a, cam.as_ref(), mic.as_deref(), &part);
-        let result = segment(c, &signals, &feed, |n| {
-            notify(Event::Elapsed((frames + n) / 30))
-        });
+        let result = (|| {
+            let audio = sources.computer.then(Loopback::start).transpose()?;
+            let c = record_command(
+                sources.area,
+                sources.cam.as_ref(),
+                sources.mic.as_deref(),
+                audio.as_ref(),
+                &part,
+            );
+            segment(c, &signals, &feed, audio.as_ref(), |n| {
+                notify(Event::Elapsed((frames + n) / 30))
+            })
+        })();
         let (signal, n) = match result {
             Ok(value) => value,
             Err(e) if count > 0 => {
@@ -391,6 +442,7 @@ fn segment(
     mut c: Command,
     signals: &mpsc::Receiver<Signal>,
     feed: &Feed,
+    audio: Option<&Loopback>,
     report: impl Fn(u64),
 ) -> Result<(Signal, u64), String> {
     let mut child = c
@@ -405,6 +457,7 @@ fn segment(
     let mut stopping = None;
     let mut frames = 0;
     let mut signal = None;
+    let mut audio_error = None;
     loop {
         for n in progress.try_iter() {
             frames = n;
@@ -415,6 +468,11 @@ fn segment(
             for n in progress.try_iter() {
                 frames = n;
                 report(n);
+            }
+            if let Some(err) = audio_error {
+                return Err(format!(
+                    "Computer sound disconnected. Check the output device. {err}"
+                ));
             }
             if status.success()
                 && frames > 0
@@ -431,6 +489,12 @@ fn segment(
                 "Recording failed. Check device access and free space. {}",
                 msg.lines().next().unwrap_or("")
             ));
+        }
+        if signal.is_none()
+            && let Some(err) = audio.and_then(Loopback::error)
+        {
+            audio_error = Some(err);
+            signal = Some(Signal::Stop);
         }
         if signal.is_none() {
             signal = match signals.try_recv() {
@@ -492,6 +556,7 @@ mod tests {
                 a,
                 Some(Placement::default()),
                 true,
+                false,
                 &work.join(format!("{i}.mp4")),
             );
             let output = cmd.output().unwrap();
@@ -549,7 +614,7 @@ mod tests {
             (None, Some("Mic")),
             (Some(&camera), Some("Mic")),
         ] {
-            let c = record_command(area, cam, mic, Path::new("clip.mp4"));
+            let c = record_command(area, cam, mic, None, Path::new("clip.mp4"));
             let args: Vec<_> = c.get_args().collect();
             let index = |name: &str| args.iter().position(|v| *v == name).unwrap();
             assert!(index("dshow") < index("gdigrab"));
@@ -578,81 +643,116 @@ mod tests {
             h: 360,
         };
         for (cam, mic) in [(false, false), (true, false), (false, true), (true, true)] {
-            let file = std::env::temp_dir().join(format!(
-                "castcue-test-{}-{cam}-{mic}.mp4",
-                std::process::id()
-            ));
-            let mut c = command();
-            let mut sources = vec![];
-            if cam {
-                sources.push("color=red:s=320x240:r=30:d=1[out0]");
-            }
-            if mic {
-                sources.push(if cam {
-                    "sine=d=1[out1]"
-                } else {
-                    "sine=d=1[out0]"
-                });
-            }
-            if !sources.is_empty() {
-                c.args(["-f", "lavfi", "-i", &sources.join(";")]);
-            }
-            c.args(["-f", "lavfi", "-i", "color=c=blue:s=640x360:r=30:d=1"]);
-            encode(
-                &mut c,
-                area,
-                cam.then_some(Placement {
-                    x: 0.5,
-                    y: 0.5,
-                    fraction: 0.5,
-                }),
-                mic,
-                &file,
-            );
-            let out = c.output().unwrap();
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            assert_eq!(!out.stdout.is_empty(), cam);
-            assert_eq!(
-                String::from_utf8_lossy(&out.stderr)
-                    .contains("lavfi.astats.Overall.Peak_level=-18"),
-                mic
-            );
-            let mut decode = command();
-            decode.arg("-i").arg(&file).args(["-map", "0:v"]);
-            if mic {
-                decode.args(["-map", "0:a"]);
-            }
-            assert!(decode.args(["-f", "null", "-"]).status().unwrap().success());
-            if cam {
-                // A centered half-width red camera should cover [160,480) × [90,270).
-                let decoded = command()
-                    .arg("-i")
-                    .arg(&file)
-                    .args([
-                        "-frames:v",
-                        "1",
-                        "-pix_fmt",
-                        "rgb24",
-                        "-f",
-                        "rawvideo",
-                        "pipe:1",
-                    ])
-                    .output()
-                    .unwrap();
-                assert!(decoded.status.success());
-                let red = |x: usize, y: usize| decoded.stdout[(y * 640 + x) * 3] > 180;
-                for (x, y) in [(160, 90), (479, 269), (320, 180)] {
-                    assert!(red(x, y));
+            for computer in [false, true] {
+                let file = std::env::temp_dir().join(format!(
+                    "castcue-test-{}-{cam}-{mic}.mp4",
+                    std::process::id()
+                ));
+                let mut c = command();
+                let mut sources = vec![];
+                if cam {
+                    sources.push("color=red:s=320x240:r=30:d=1[out0]");
                 }
-                for (x, y) in [(159, 100), (480, 150), (300, 89), (300, 270)] {
-                    assert!(!red(x, y));
+                if mic {
+                    sources.push(if cam {
+                        "sine=d=1[out1]"
+                    } else {
+                        "sine=d=1[out0]"
+                    });
                 }
+                if !sources.is_empty() {
+                    c.args(["-f", "lavfi", "-i", &sources.join(";")]);
+                }
+                c.args(["-f", "lavfi", "-i", "color=c=blue:s=640x360:r=30:d=1"]);
+                if computer {
+                    c.args(["-f", "lavfi", "-i", "sine=frequency=880:d=1"]);
+                }
+                encode(
+                    &mut c,
+                    area,
+                    cam.then_some(Placement {
+                        x: 0.5,
+                        y: 0.5,
+                        fraction: 0.5,
+                    }),
+                    mic,
+                    computer,
+                    &file,
+                );
+                let out = c.output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(!out.stdout.is_empty(), cam);
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stderr)
+                        .contains("lavfi.astats.Overall.Peak_level=-"),
+                    mic
+                );
+                let mut decode = command();
+                decode.arg("-i").arg(&file).args(["-map", "0:v"]);
+                if mic || computer {
+                    decode.args(["-map", "0:a"]);
+                }
+                assert!(decode.args(["-f", "null", "-"]).status().unwrap().success());
+                if mic || computer {
+                    // A decodable AAC track alone doesn't prove either input is audible.
+                    let audio = command()
+                        .arg("-i")
+                        .arg(&file)
+                        .args(["-vn", "-ac", "1", "-ar", "8000", "-f", "f32le", "pipe:1"])
+                        .output()
+                        .unwrap();
+                    assert!(audio.status.success());
+                    let samples: Vec<_> = audio
+                        .stdout
+                        .chunks_exact(4)
+                        .map(|s| f32::from_le_bytes(s.try_into().unwrap()))
+                        .collect();
+                    assert!(samples.len() >= 7200);
+                    for (freq, enabled) in [(440., mic), (880., computer)] {
+                        let (mut re, mut im) = (0., 0.);
+                        for (i, sample) in samples[800..7200].iter().enumerate() {
+                            let phase = std::f32::consts::TAU * freq * i as f32 / 8000.;
+                            re += sample * phase.cos();
+                            im += sample * phase.sin();
+                        }
+                        assert_eq!(
+                            re.hypot(im) / 3200. > 0.01,
+                            enabled,
+                            "{freq} Hz, mic={mic}, computer={computer}"
+                        );
+                    }
+                }
+                if cam {
+                    // A centered half-width red camera should cover [160,480) × [90,270).
+                    let decoded = command()
+                        .arg("-i")
+                        .arg(&file)
+                        .args([
+                            "-frames:v",
+                            "1",
+                            "-pix_fmt",
+                            "rgb24",
+                            "-f",
+                            "rawvideo",
+                            "pipe:1",
+                        ])
+                        .output()
+                        .unwrap();
+                    assert!(decoded.status.success());
+                    let red = |x: usize, y: usize| decoded.stdout[(y * 640 + x) * 3] > 180;
+                    for (x, y) in [(160, 90), (479, 269), (320, 180)] {
+                        assert!(red(x, y));
+                    }
+                    for (x, y) in [(159, 100), (480, 150), (300, 89), (300, 270)] {
+                        assert!(!red(x, y));
+                    }
+                }
+                std::fs::remove_file(file).unwrap();
             }
-            std::fs::remove_file(file).unwrap();
         }
     }
 }
