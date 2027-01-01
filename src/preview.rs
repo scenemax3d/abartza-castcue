@@ -5,7 +5,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex, mpsc},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub const METER: &str = r"aresample=async=1000,astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=Peak_level,ametadata=print:key=lavfi.astats.Overall.Peak_level:file='pipe\:2':direct=1";
@@ -100,10 +100,17 @@ impl Feed {
     }
 }
 
+pub fn camera_busy(message: &str) -> bool {
+    message.contains("Could not run graph") || message.contains("device already in use")
+}
+
 #[derive(Default)]
 pub struct Preview {
     name: Option<String>,
     child: Option<Child>,
+    diagnostics: Option<thread::JoinHandle<String>>,
+    retry_at: Option<Instant>,
+    pub detail: String,
     pub feed: Feed,
     pub failed: bool,
 }
@@ -114,6 +121,9 @@ impl Preview {
             let _ = child.wait();
         }
         self.name = None;
+        self.diagnostics = None;
+        self.retry_at = None;
+        self.detail.clear();
         self.failed = false;
         self.feed = Feed::default();
     }
@@ -124,8 +134,21 @@ impl Preview {
             {
                 self.child = None;
                 self.failed = true;
+                self.detail = self
+                    .diagnostics
+                    .take()
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                if camera && camera_busy(&self.detail) {
+                    self.retry_at = Some(Instant::now() + Duration::from_secs(5));
+                }
             }
-            return false;
+            if self
+                .retry_at
+                .is_none_or(|deadline| Instant::now() < deadline)
+            {
+                return false;
+            }
         }
         self.reset();
         if let Some(device) = name {
@@ -149,10 +172,13 @@ impl Preview {
             }
             match c.stdin(Stdio::null()).stderr(Stdio::piped()).spawn() {
                 Ok(mut child) => {
-                    self.feed.read(&mut child, None);
+                    self.diagnostics = Some(self.feed.read(&mut child, None));
                     self.child = Some(child);
                 }
-                Err(_) => self.failed = true,
+                Err(e) => {
+                    self.failed = true;
+                    self.detail = e.to_string();
+                }
             }
         }
         true
@@ -328,6 +354,14 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retries_directshow_conflicts_only() {
+        assert!(camera_busy(
+            "[dshow @ 123] Could not run graph (sometimes caused by a device already in use by other application)"
+        ));
+        assert!(!camera_busy("Could not find video device with name Webcam"));
+        assert!(!camera_busy("Access denied"));
+    }
     #[test]
     fn placement_matches_recorded_pixels() {
         let canvas = Area {

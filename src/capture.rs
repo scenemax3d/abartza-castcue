@@ -260,7 +260,7 @@ fn record(
             &inputs.join(":"),
         ]);
     }
-    encode(&mut c, a, cam.map(|c| c.1), mic.is_some(), &file);
+    encode(&mut c, a, cam.as_ref().map(|c| c.1), mic.is_some(), &file);
     let hot = unsafe {
         RegisterHotKey(
             std::ptr::null_mut(),
@@ -292,6 +292,11 @@ fn record(
                 return Ok(file);
             }
             let msg = errors.join().unwrap_or_default();
+            if cam.is_some() && preview::camera_busy(&msg) {
+                return Err(
+                    "Recording failed. Close any app using the camera, then try again.".into(),
+                );
+            }
             return Err(format!(
                 "Recording failed. Check device access and free space. {}",
                 msg.lines().next().unwrap_or("")

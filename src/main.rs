@@ -542,7 +542,11 @@ impl eframe::App for App {
                             ui,
                             r(482., 307., 282., 34.),
                             if self.camera.failed {
-                                "Camera unavailable • Retry"
+                                if preview::camera_busy(&self.camera.detail) {
+                                    "Camera busy • Retry now"
+                                } else {
+                                    "Camera unavailable • Retry"
+                                }
                             } else {
                                 "Place camera on screen"
                             },
@@ -621,7 +625,16 @@ impl eframe::App for App {
                     }
                 }
                 let status = r(20., 491., 760., 34.);
-                if !self.error.is_empty() {
+                if self.camera.failed && self.cam.is_some() {
+                    let hint = if preview::camera_busy(&self.camera.detail) {
+                        "Another app may be using the camera. Close it or disable its video. Retrying every 5 seconds."
+                    } else {
+                        "Check the camera connection and Windows camera permissions, then retry."
+                    };
+                    center(&p,status,hint,14.,Color32::from_rgb(172,39,62));
+                    ui.interact(status,Id::new("camera-error"),Sense::hover())
+                        .on_hover_text(&self.camera.detail);
+                } else if !self.error.is_empty() {
                     let short: String = self.error.chars().take(93).collect();
                     center(&p, status, &short, 14., Color32::from_rgb(172, 39, 62));
                     ui.interact(status, Id::new("error"), Sense::hover())
