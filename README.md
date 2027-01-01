@@ -6,7 +6,7 @@ A small native Windows recorder built with Rust, eframe and FFmpeg.
 
 ## Record your first video
 
-1. Choose **Full screen** for the primary display, or **Select area** and drag over a frozen view of it. Press Esc to cancel. Select at least 64 × 64 pixels. The landscape on the home screen shows the crop position.
+1. Choose **Full screen** for the primary display, or **Select area** and drag over a frozen view of it. Press Esc to cancel. Select at least 64 × 64 pixels. A purple frame stays on your desktop and CastCue previews the area live. Drag the size label to move it or pull an edge or corner to resize. You can work through the open center. Choose **Full screen** to remove the frame.
 2. Choose a microphone and camera if you want them. Both start off. Refresh devices after plugging something in. The microphone meter responds to sound. Green indicates normal levels, amber is loud and red is near clipping. The camera starts in the lower right. Drag it to move it or pull any corner to resize.
 3. For precise placement, click **Place camera on screen**. Drag over the desktop snapshot inside the recording area. Press Enter to accept or Esc to undo. The camera uses a centered 16:9 crop. Position and size are fixed when recording starts.
 4. Click **Start recording**. CastCue minimizes. Press **Ctrl + Shift + F8** to finish, or restore CastCue from the taskbar and click **Stop recording**.
@@ -14,7 +14,7 @@ A small native Windows recorder built with Rust, eframe and FFmpeg.
 
 ![Camera placement with a synthetic test pattern and microphone tone](preview.png)
 
-Selecting a device starts live monitoring immediately and keeps it active after recording stops. Select **Off** or close CastCue to release it. Restore the window while recording to see the live meter and camera. The restored window will appear in the recording if it overlaps the capture area.
+Selecting a device starts live monitoring immediately and keeps it active after recording stops. Select **Off** or close CastCue to release it. Restore the window while recording to see the live meter and camera. The frame turns red and locks while recording. On supported Windows systems, CastCue excludes its own window and frame from both the FFmpeg preview and the video, so windows behind them remain visible. This also hides CastCue from other capture tools that respect [Windows display affinity](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity). Keep CastCue minimized if the preview reports that exclusion is unavailable.
 
 CastCue records one primary display region, one optional microphone and one optional camera. It does not capture speaker audio or broadcast. The screen picker holds a temporary screenshot in memory. If a device fails, check Windows camera or microphone permissions and close other apps using that device.
 

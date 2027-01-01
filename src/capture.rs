@@ -99,11 +99,14 @@ impl Area {
         format!("{}x{}", self.w, self.h)
     }
     pub fn input(self, c: &mut Command) {
+        self.desktop(c, "30");
+    }
+    pub fn desktop(self, c: &mut Command, fps: &str) {
         c.args([
             "-f",
             "gdigrab",
             "-framerate",
-            "30",
+            fps,
             "-offset_x",
             &self.x.to_string(),
             "-offset_y",

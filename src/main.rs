@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod border;
 mod capture;
 mod preview;
 use capture::{Area as Region, Devices, Event, Session, folder};
@@ -101,17 +102,6 @@ fn landscape(p: &Painter, area: Region, camera: bool) {
         }
         p.add(mesh);
     }
-    let screen = Region::screen();
-    let f = |x, y| {
-        pos2(
-            40. + 400. * x as f32 / screen.w as f32,
-            105. + 225. * y as f32 / screen.h as f32,
-        )
-    };
-    let region = Rect::from_min_max(f(area.x, area.y), f(area.x + area.w, area.y + area.h));
-    if area != screen && !camera {
-        p.rect_stroke(region, 3, Stroke::new(2.0_f32, WHITE), StrokeKind::Inside);
-    }
     if camera {
         return;
     }
@@ -178,6 +168,9 @@ fn device(ui: &mut Ui, y: f32, name: &str, items: &[String], choice: &mut Option
 }
 #[derive(Default)]
 struct App {
+    excluded: bool,
+    border: Option<border::Border>,
+    desktop: preview::Screen,
     camera: preview::Preview,
     microphone: preview::Preview,
     editor: preview::Editor,
@@ -261,6 +254,37 @@ impl App {
                 }
             });
     }
+    fn draw_preview(&mut self, ui: &mut Ui, area: Region, busy: bool, live: bool) {
+        let p = ui.painter().clone();
+        if self.area.is_none() {
+            landscape(&p, area, self.cam.is_some());
+        }
+        if self.cam.is_some() || self.area.is_some() {
+            let frame = r(40., 105., 400., 225.);
+            let size = vec2(area.w as f32, area.h as f32);
+            let canvas =
+                Rect::from_center_size(frame.center(), size * (400. / size.x).min(225. / size.y));
+            if self.area.is_some() {
+                p.rect_filled(frame, 12, INK);
+                if let Some(tex) = &self.desktop.texture {
+                    p.image(tex.id(), canvas, r(0., 0., 1., 1.), WHITE);
+                } else {
+                    let hint = if !live {
+                        "Capture exclusion unavailable"
+                    } else if self.desktop.failed() {
+                        "Preview unavailable"
+                    } else {
+                        "Updating preview..."
+                    };
+                    center(&p, frame, hint, 15., WHITE);
+                }
+            }
+            if self.cam.is_some() {
+                self.editor
+                    .draw(ui, canvas, area, self.texture.as_ref(), !busy);
+            }
+        }
+    }
     fn meter(&self, p: &Painter) {
         let level = if let Some(s) = &self.session {
             s.feed.level()
@@ -294,6 +318,8 @@ impl App {
         });
     }
     fn pick(&mut self, ctx: &Context) {
+        self.border = None;
+        self.desktop.sync(ctx, None);
         let (tx, rx) = mpsc::channel();
         self.shot = Some(rx);
         let ctx = ctx.clone();
@@ -439,8 +465,26 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.poll(ctx);
-        let area = self.area.unwrap_or_else(Region::screen);
         let busy = self.session.is_some();
+        if let Some(selected) = self.area
+            && self.image.is_none()
+            && self.shot.is_none()
+        {
+            if self.border.is_none() && !busy {
+                self.border = border::Border::new(selected, false);
+            }
+            if let Some(frame) = &self.border {
+                self.area = Some(frame.sync(busy));
+            }
+            ctx.request_repaint_after(Duration::from_millis(40));
+        } else {
+            self.border = None;
+        }
+        let live = self.excluded && self.border.as_ref().is_some_and(|f| f.excluded);
+        let visible = !ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        self.desktop
+            .sync(ctx, self.area.filter(|_| live && visible));
+        let area = self.area.unwrap_or_else(Region::screen);
         if let Some(session) = &self.session {
             session.feed.texture(ctx, &mut self.texture);
         } else {
@@ -470,7 +514,7 @@ impl eframe::App for App {
                 p.circle_stroke(pos2(43., 38.), 10., Stroke::new(3.0_f32, WHITE));
                 p.circle_filled(pos2(43., 38.), 5., WHITE);
                 label(&p, 72., 37., "CastCue", 25., INK);
-                if self.cam.is_some() {
+                if self.cam.is_some() || self.area.is_some() {
                     label(
                         &p,
                         205.,
@@ -491,26 +535,7 @@ impl eframe::App for App {
                 }
                 p.rect_filled(r(24., 88., 432., 315.), 21, WHITE);
                 p.rect_filled(r(470., 88., 306., 315.), 21, WHITE);
-                landscape(&p, area, self.cam.is_some());
-                if self.cam.is_some() {
-                    let frame = r(40., 105., 400., 225.);
-                    let size = vec2(area.w as f32, area.h as f32);
-                    let canvas = Rect::from_center_size(
-                        frame.center(),
-                        size * (400. / size.x).min(225. / size.y),
-                    );
-                    let shade = Color32::from_black_alpha(170);
-                    for side in [
-                        Rect::from_min_max(frame.min, pos2(canvas.left(), frame.bottom())),
-                        Rect::from_min_max(pos2(canvas.right(), frame.top()), frame.max),
-                        Rect::from_min_max(frame.min, pos2(frame.right(), canvas.top())),
-                        Rect::from_min_max(pos2(frame.left(), canvas.bottom()), frame.max),
-                    ] {
-                        p.rect_filled(side, 2, shade);
-                    }
-                    self.editor
-                        .draw(ui, canvas, area, self.texture.as_ref(), !busy);
-                }
+                self.draw_preview(ui,area,busy,live);
                 if self.mic.is_some() {
                     self.meter(&p);
                 }
@@ -525,6 +550,8 @@ impl eframe::App for App {
                         if active { WHITE } else { INK },
                     ) {
                         self.area = None;
+                        self.border = None;
+                        self.desktop.sync(ctx, None);
                     }
                     if button(
                         ui,
@@ -615,6 +642,14 @@ impl eframe::App for App {
                         self.camera.reset();
                         self.microphone.reset();
                         self.texture = None;
+                        self.desktop.sync(ctx, None);
+                        if let Some(frame) = &self.border {
+                            if frame.excluded {
+                                frame.sync(true);
+                            } else {
+                                self.border = None;
+                            }
+                        }
                         self.session = Some(Session::start(
                             ctx.clone(),
                             area,
@@ -662,6 +697,7 @@ impl eframe::App for App {
                             }
                         ),
                         None if busy => "Starting capture...".into(),
+                        None if self.area.is_some() => "Drag the size label to move the frame. Pull an edge or corner to resize.".into(),
                         None if self.cam.is_some() => {
                             "Drag your camera to move it. Pull any corner to resize.".into()
                         }
@@ -719,7 +755,10 @@ fn main() -> eframe::Result {
                 s.visuals.widgets.inactive.corner_radius = 10.into();
                 s.visuals.selection.bg_fill = LILAC;
             });
-            let mut app = App::default();
+            let mut app = App {
+                excluded: border::exclude(cc),
+                ..Default::default()
+            };
             app.refresh(ctx);
             Ok(Box::new(app))
         }),

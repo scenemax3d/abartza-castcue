@@ -170,18 +170,21 @@ impl Preview {
                 c.args(["-map", "0:a", "-af", METER, "-f", "null", "-"])
                     .stdout(Stdio::null());
             }
-            match c.stdin(Stdio::null()).stderr(Stdio::piped()).spawn() {
-                Ok(mut child) => {
-                    self.diagnostics = Some(self.feed.read(&mut child, None));
-                    self.child = Some(child);
-                }
-                Err(e) => {
-                    self.failed = true;
-                    self.detail = e.to_string();
-                }
-            }
+            self.launch(c);
         }
         true
+    }
+    fn launch(&mut self, mut c: Command) {
+        match c.stdin(Stdio::null()).stderr(Stdio::piped()).spawn() {
+            Ok(mut child) => {
+                self.diagnostics = Some(self.feed.read(&mut child, None));
+                self.child = Some(child);
+            }
+            Err(e) => {
+                self.failed = true;
+                self.detail = e.to_string();
+            }
+        }
     }
 }
 impl Drop for Preview {
@@ -404,5 +407,60 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+/// Capture the same physical rectangle as the recorder. Wait for a pause in a
+/// resize gesture before starting FFmpeg so it never spawns per pointer event.
+#[derive(Default)]
+pub struct Screen {
+    area: Option<Area>,
+    changed: Option<Instant>,
+    process: Preview,
+    pub texture: Option<TextureHandle>,
+}
+impl Screen {
+    pub fn sync(&mut self, ctx: &Context, area: Option<Area>) {
+        if area != self.area {
+            self.process.reset();
+            self.area = area;
+            self.texture = None;
+            self.changed = Some(Instant::now());
+        }
+        let Some(area) = area else { return };
+        if let Some(time) = self.changed {
+            if time.elapsed() < Duration::from_millis(150) {
+                return;
+            }
+            self.changed = None;
+            let mut c = command();
+            area.desktop(&mut c, "10");
+            c.args([
+                "-vf",
+                "scale=320:180:flags=bilinear",
+                "-pix_fmt",
+                "rgb24",
+                "-threads",
+                "1",
+                "-f",
+                "rawvideo",
+                "-flush_packets",
+                "1",
+                "pipe:1",
+            ])
+            .stdout(Stdio::piped());
+            self.process.launch(c);
+        }
+        if let Some(child) = self.process.child.as_mut()
+            && !matches!(child.try_wait(), Ok(None))
+        {
+            self.process.reset();
+            self.texture = None;
+            self.process.failed = true;
+        }
+        self.process.feed.texture(ctx, &mut self.texture);
+    }
+    pub fn failed(&self) -> bool {
+        self.process.failed
     }
 }
